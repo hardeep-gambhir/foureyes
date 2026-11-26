@@ -1,8 +1,9 @@
-// FilmLook: the colour and texture of cheap stereo film cameras shot on consumer negative
-// and scanned at a lab: soft plastic lenses, red halation around highlights, warm punchy
-// colour, rolled-off highlights and grain. CLEAN keeps the phone picture, with its levels
-// set. Both start by setting black and white points from the picture itself, because phone
-// video comes out flat.
+// FilmLook: the colour of a multi-lens film camera's scans (the RETO / Nishika pictures on
+// hudzah.com, measured): exposure sits in the middle (median brightness ~0.45), the brightest
+// highlights top out around 0.85 and nothing is ever blown to white, shadows lean slightly
+// cool, colour is natural rather than punchy, with a soft lens, a little halation and grain.
+// CLEAN keeps the phone's colour but with the same exposure and highlight roll-off, so it
+// never looks blown out either.
 
 import Foundation
 import CoreImage
@@ -31,7 +32,9 @@ public enum FilmLook {
     static var skip: Set<String> = Set((ProcessInfo.processInfo.environment["FE_SKIP"] ?? "").split(separator: ",").map(String.init))
 
     /// Black and white points (display-referred 0…1) from a small render of the picture.
-    static func levels(_ img: CIImage) -> (Double, Double) {
+    struct Levels { var black: Double; var white: Double; var gain: Double }
+
+    static func levels(_ img: CIImage) -> Levels {
         let e = img.extent
         let s = 96 / max(e.width, e.height)
         let small = img.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)).transformed(by: CGAffineTransform(scaleX: s, y: s))
@@ -46,10 +49,17 @@ public enum FilmLook {
             lum.append((0.2126 * r + 0.7152 * g + 0.0722 * b) / 255)
         }
         let lo = Double(percentile(lum, 0.004)), hi = Double(percentile(lum, 0.996))
-        // stretch most of the way, never all the way: a dark scene should stay dark
+        let med = Double(percentile(lum, 0.5))
+        // black point most of the way; white point only for dim pictures (never pushes
+        // already-bright highlights toward clipping)
         let b = min(0.10, lo) * 0.85
-        let wp = max(0.85, hi); let wv = wp + (1 - wp) * 0.5
-        return (b, max(b + 0.3, wv))
+        let wp = max(b + 0.3, max(0.92, hi))
+        // exposure: bring the middle toward 0.45, gently, in linear light; a night shot stays
+        // darker than a sunny one
+        let m = max(0.02, (med - b) / (wp - b))
+        let target = 0.45 * pow(m / 0.45, 0.35)
+        let gain = min(1.5, max(0.55, pow(target, 2.2) / pow(m, 2.2)))
+        return Levels(black: b, white: wp, gain: gain)
     }
 
     static func frame(_ input: CIImage, style: LookStyle, cube: Data, grainOffset: CGPoint) -> CIImage {
@@ -63,22 +73,6 @@ public enum FilmLook {
             let soft = CIFilter.gaussianBlur(); soft.inputImage = img.clampedToExtent(); soft.radius = Float(0.55 * scale)
             img = soft.outputImage!.cropped(to: ext)
 
-            // halation: highlights bleed red-orange into the emulsion
-            let hl = CIFilter.colorMatrix()
-            hl.inputImage = img
-            hl.rVector = CIVector(x: 0.6, y: 0.3, z: 0.1, w: 0)
-            hl.gVector = CIVector(x: 0.6, y: 0.3, z: 0.1, w: 0)
-            hl.bVector = CIVector(x: 0.6, y: 0.3, z: 0.1, w: 0)
-            hl.biasVector = CIVector(x: -0.8, y: -0.8, z: -0.8, w: 0)
-            let clamp = CIFilter.colorClamp(); clamp.inputImage = hl.outputImage
-            clamp.minComponents = CIVector(x: 0, y: 0, z: 0, w: 1); clamp.maxComponents = CIVector(x: 1, y: 1, z: 1, w: 1)
-            let hb = CIFilter.gaussianBlur(); hb.inputImage = clamp.outputImage!.clampedToExtent(); hb.radius = Float(16 * scale)
-            let tint = CIFilter.colorMatrix(); tint.inputImage = hb.outputImage!.cropped(to: ext)
-            tint.rVector = CIVector(x: 0.6, y: 0, z: 0, w: 0)
-            tint.gVector = CIVector(x: 0.16, y: 0, z: 0, w: 0)
-            tint.bVector = CIVector(x: 0.05, y: 0, z: 0, w: 0)
-            let add = CIFilter.additionCompositing(); add.inputImage = tint.outputImage; add.backgroundImage = img
-            if !skip.contains("hal") { img = add.outputImage!.cropped(to: ext) }
         } else {
             let sh = CIFilter.sharpenLuminance(); sh.inputImage = img; sh.sharpness = 0.35; sh.radius = Float(1.2 * scale)
             img = sh.outputImage!.cropped(to: ext)
@@ -92,7 +86,25 @@ public enum FilmLook {
 
         guard film else { return img }
 
-        let vig = CIFilter.vignette(); vig.inputImage = img; vig.intensity = 0.5; vig.radius = Float(1.5 * scale)
+        // halation: a faint red-orange glow around the brightest highlights. Screen-blended
+        // after the grade at low strength, so it can tint but never push anything to white.
+        let hl = CIFilter.colorMatrix()
+        hl.inputImage = img
+        let lw = CIVector(x: 0.2126 * 5, y: 0.7152 * 5, z: 0.0722 * 5, w: 0)
+        hl.rVector = lw; hl.gVector = lw; hl.bVector = lw
+        hl.biasVector = CIVector(x: -0.72 * 5, y: -0.72 * 5, z: -0.72 * 5, w: 0)
+        let clamp = CIFilter.colorClamp(); clamp.inputImage = hl.outputImage
+        clamp.minComponents = CIVector(x: 0, y: 0, z: 0, w: 1); clamp.maxComponents = CIVector(x: 1, y: 1, z: 1, w: 1)
+        let hb = CIFilter.gaussianBlur(); hb.inputImage = clamp.outputImage!.clampedToExtent(); hb.radius = Float(14 * scale)
+        let tint = CIFilter.colorMatrix(); tint.inputImage = hb.outputImage!.cropped(to: ext)
+        tint.rVector = CIVector(x: 0.14, y: 0, z: 0, w: 0)
+        tint.gVector = CIVector(x: 0.04, y: 0, z: 0, w: 0)
+        tint.bVector = CIVector(x: 0.01, y: 0, z: 0, w: 0)
+        tint.aVector = CIVector(x: 0, y: 0, z: 0, w: 0); tint.biasVector = CIVector(x: 0, y: 0, z: 0, w: 1)
+        let scr = CIFilter.screenBlendMode(); scr.inputImage = tint.outputImage; scr.backgroundImage = img
+        if !skip.contains("hal") { img = scr.outputImage!.cropped(to: ext) }
+
+        let vig = CIFilter.vignette(); vig.inputImage = img; vig.intensity = 0.35; vig.radius = Float(1.5 * scale)
         img = vig.outputImage!.cropped(to: ext)
 
         // grain: soft clumps, multiplicative in linear light so it reads evenly
@@ -100,7 +112,7 @@ public enum FilmLook {
             .transformed(by: CGAffineTransform(translationX: -grainOffset.x, y: -grainOffset.y))
             .transformed(by: CGAffineTransform(scaleX: 1.6 * scale, y: 1.6 * scale))
         let nb = CIFilter.gaussianBlur(); nb.inputImage = noise.settingAlphaOne(in: .infinite); nb.radius = Float(0.7 * scale)
-        let amp: CGFloat = 0.42
+        let amp: CGFloat = 0.26
         let mono = CIFilter.colorMatrix(); mono.inputImage = nb.outputImage!.cropped(to: ext)
         let v = CIVector(x: amp / 3, y: amp / 3, z: amp / 3, w: 0)
         mono.rVector = v; mono.gVector = v; mono.bVector = v
@@ -108,37 +120,40 @@ public enum FilmLook {
         mono.biasVector = CIVector(x: 1 - amp / 2, y: 1 - amp / 2, z: 1 - amp / 2, w: 1)
         let g = CIFilter.multiplyCompositing(); g.inputImage = mono.outputImage; g.backgroundImage = img
         if !skip.contains("grain") { img = g.outputImage!.cropped(to: ext) }
-        return img
+        let cc = CIFilter.colorClamp(); cc.inputImage = img
+        cc.minComponents = CIVector(x: 0, y: 0, z: 0, w: 0); cc.maxComponents = CIVector(x: 0.95, y: 0.95, z: 0.95, w: 1)
+        return cc.outputImage!.cropped(to: ext)
     }
 
-    /// FILM: consumer colour negative, scanned warm and punchy: deep but not crushed blacks,
-    /// rich colour, reds toward orange, greens toward teal, highlights rolling off creamy.
+    /// Highlight roll-off shared by both looks: linear below `knee`, then easing toward
+    /// `top`, so a white window lands near `top` instead of clipping.
+    static func shoulder(_ c: Double, knee: Double, top: Double) -> Double {
+        guard c > knee else { return c }
+        let span = top - knee
+        return knee + span * (1 - exp(-(c - knee) / span))
+    }
+
+    /// FILM: the scans' look. Mid exposure, gentle contrast, no clipped whites, natural colour,
+    /// slightly cool shadows and slightly warm highlights.
     static func gradeFilm(_ r0: Double, _ g0: Double, _ b0: Double) -> (Double, Double, Double) {
         var r = r0, g = g0, b = b0
-        // warm balance
-        r *= 1.03; b *= 0.95
         let l0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        let sat = 1.10
+        let sat = 0.96
         r = l0 + (r - l0) * sat; g = l0 + (g - l0) * sat; b = l0 + (b - l0) * sat
-        // reds lean orange, greens lean teal
-        g += 0.04 * max(0, r - g) * (1 - b)
-        b += 0.03 * max(0, g - r) * max(0, g - b)
         func tone(_ x: Double) -> Double {
-            let x = min(1.1, max(0, x))
-            let s = x * x * (3 - 2 * x)
-            let c = 0.45 * x + 0.55 * s
-            // creamy roll-off: highlights compress instead of clipping
-            let k = 0.72
-            let shoulder = c > k ? k + (1 - k) * (1 - exp(-(c - k) / (1 - k) * 1.6)) / (1 - exp(-1.6)) * 0.97 : c
-            return 0.02 + shoulder * 0.965
+            let x = min(1.6, max(0, x))
+            let xs = min(1, x)
+            let s = xs * xs * (3 - 2 * xs)
+            let c = 0.7 * x + 0.3 * s
+            return 0.025 + shoulder(c, knee: 0.6, top: 0.95) * 0.97
         }
         r = tone(r); g = tone(g); b = tone(b)
         let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        // tint the shadows only where there is something to tint; near-black stays neutral
-        let sh = pow(max(0, 1 - l), 2.0) * min(1, l * 5), hi = pow(max(0, l), 2.0)
-        r += -0.012 * sh + 0.030 * hi
-        g += 0.006 * sh + 0.012 * hi
-        b += 0.010 * sh - 0.035 * hi
+        // cool (cyan-blue) shadows, as in the scans; near-black and highlights stay neutral-warm
+        let sh = pow(max(0, 1 - l / 0.5), 1.5) * min(1, l * 8), hi = pow(max(0, (l - 0.5) / 0.4), 2.0)
+        r += -0.045 * sh + 0.012 * hi
+        g += 0.006 * sh + 0.002 * hi
+        b += 0.075 * sh - 0.018 * hi
         return (min(1, max(0, r)), min(1, max(0, g)), min(1, max(0, b)))
     }
 
@@ -150,18 +165,19 @@ public enum FilmLook {
         let sat = 1.0 + 0.12 * (1 - (mx - mn))   // vibrance: lift muted colours more
         r = l0 + (r - l0) * sat; g = l0 + (g - l0) * sat; b = l0 + (b - l0) * sat
         func tone(_ x: Double) -> Double {
-            let x = min(1, max(0, x))
-            return 0.75 * x + 0.25 * x * x * (3 - 2 * x)
+            let x = min(1.6, max(0, x))
+            let xs = min(1, x)
+            return shoulder(0.8 * x + 0.2 * xs * xs * (3 - 2 * xs), knee: 0.65, top: 0.94)
         }
         return (tone(r), tone(g), tone(b))
     }
 
-    static func makeCube(style: LookStyle, levels: (Double, Double)) -> Data {
+    static func makeCube(style: LookStyle, levels: Levels) -> Data {
         let n = cubeSize
-        let (bp, wp) = levels
+        let bp = levels.black, wp = levels.white, gain = levels.gain
         var f = [Float](repeating: 0, count: n * n * n * 4)
         var k = 0
-        func lv(_ x: Double) -> Double { max(0, (x - bp) / (wp - bp)) }
+        func lv(_ x: Double) -> Double { pow(pow(max(0, (x - bp) / (wp - bp)), 2.2) * gain, 1 / 2.2) }
         for bi in 0..<n { for gi in 0..<n { for ri in 0..<n {
             let r = lv(Double(ri) / Double(n - 1)), g = lv(Double(gi) / Double(n - 1)), b = lv(Double(bi) / Double(n - 1))
             let o = style == .film ? gradeFilm(r, g, b) : gradeClean(r, g, b)

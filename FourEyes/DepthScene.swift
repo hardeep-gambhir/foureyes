@@ -174,23 +174,15 @@ final class DepthScene {
         return r
     }
 
-    /// A gentle sway video of this picture, for sharing.
-    func writeSway(to url: URL, width: Int = 1080, seconds: Double = 4) throws {
+    /// The picture as `count` views from evenly spaced camera positions, left to right, like
+    /// the lenses of a multi-lens camera. Rendered from a copy, so it can run off the main thread
+    /// while the live view keeps drawing.
+    func views(count: Int = 4, width: Int = 1080) -> [CGImage] {
         let copy = DepthScene(model: model, textures: tex, zScale: zScale, pivot: pivot)
         let r = copy.renderer()
-        let h = Int((Double(width) / Double(Self.aspect)).rounded())
-        let fps: Int32 = 30, total = Int(seconds * Double(fps))
-        try Exporter.writeVideo(to: url, width: width, height: h, fps: fps, total: total) { f, pb in
-            let s = Exporter.swing(f, of: total)
-            guard let cg = copy.snapshot(r, tilt: SIMD2(s, 0.25 * sin(Double(f) / Double(total) * 4 * .pi)), width: width) else { return }
-            CVPixelBufferLockBaseAddress(pb, [])
-            if let ctx = CGContext(data: CVPixelBufferGetBaseAddress(pb), width: width, height: h, bitsPerComponent: 8,
-                                   bytesPerRow: CVPixelBufferGetBytesPerRow(pb), space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
-                ctx.interpolationQuality = .high
-                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: h))
-            }
-            CVPixelBufferUnlockBaseAddress(pb, [])
+        return (0..<count).compactMap { k in
+            let t = count < 2 ? 0 : -1 + 2 * Double(k) / Double(count - 1)
+            return copy.snapshot(r, tilt: SIMD2(t, 0), width: width)
         }
     }
 }

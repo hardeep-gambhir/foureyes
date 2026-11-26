@@ -1,6 +1,6 @@
 # Four Eyes
 
-An iPhone camera for 3D pictures you hold in your hand. Take a picture, then tilt the phone: the subject stays where it is while the background slides behind it and anything in front slides the other way, like a hologram card. It started from the wigglegrams on hudzah.com, shot on a four-lens Nishika N8000.
+An iPhone camera for 3D wigglegrams in the style of a four-lens film camera (RETO, Nishika). Each picture plays as four views, each held 0.1 s and played forward and back (1-2-3-4-3-2-1), with hard cuts, so the subject stays put and everything else rocks around it. Switch to Tilt to move through it with the phone instead. It started from the wigglegrams on hudzah.com, shot on a four-lens Nishika N8000.
 
 ## Modes
 
@@ -10,7 +10,7 @@ An iPhone camera for 3D pictures you hold in your hand. Take a picture, then til
 
 The library button opens any Portrait photo (it uses the saved depth), any plain photo (Vision's subject mask stands in for depth), or any video (treated as a sweep).
 
-Every picture is kept in the in-app gallery (bottom-left thumbnail), so you can come back and tilt it again. The share button makes a short swaying video for places that can't tilt.
+Every picture is kept in the in-app gallery (bottom-left thumbnail), so you can come back and tilt it again. The share button exports the wiggle in the reference camera's format: 20 fps, two frames per view, six seconds.
 
 ## How a PHOTO becomes 3D
 
@@ -36,7 +36,7 @@ Tilt comes from Core Motion gravity, smoothed. The neutral position drifts towar
 
 ## Look
 
-`FilmLook.swift`. Both looks start by setting black and white points from the picture itself, because phone frames come out flat. **Film** adds a warm negative-scan grade, a creamy highlight roll-off, red halation, a soft lens, a vignette and grain. **Clean** adds a little vibrance and contrast, plus light sharpening.
+`FilmLook.swift`. Matched to the reference scans by measurement. The middle of the picture sits near 0.45 brightness, the brightest highlights top out around 0.8–0.9 and nothing is blown to white, shadows lean slightly cool, and colour is natural rather than punchy. Exposure is pulled toward that middle in linear light (a night shot stays darker than a sunny one), and a soft shoulder rolls highlights off instead of clipping them. **Film** adds a soft lens, a faint red glow around the brightest highlights (screen-blended so it can't brighten anything to white), a light vignette and grain. **Clean** keeps the phone's colour with the same exposure and roll-off.
 
 ## Measured
 

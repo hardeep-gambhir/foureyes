@@ -1,5 +1,5 @@
-// Exporter: the picture is meant to be tilted in the app. To share it elsewhere, it becomes a
-// short video of the same view swaying gently side to side, as if someone were tilting it.
+// Exporter: to share a picture outside the app, it becomes a wiggle video in the same format
+// as the reference camera's: four views, 0.1 s each, forward and back.
 
 import Foundation
 import CoreImage
@@ -12,9 +12,6 @@ public enum Exporter {
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
         return views.compactMap { wiggleContext.createCGImage($0, from: $0.extent, format: .RGBA8, colorSpace: cs) }
     }
-
-    /// Position along the swing (-1…1) for frame f of a seamless loop.
-    public static func swing(_ f: Int, of total: Int) -> Double { sin(Double(f) / Double(total) * 2 * .pi) }
 
     /// Writes `total` frames at `fps`, each drawn by `frame` into a BGRA pixel buffer.
     public static func writeVideo(to url: URL, width w: Int, height h: Int, fps: Int32 = 30, total: Int,
@@ -49,28 +46,24 @@ public enum Exporter {
         if writer.status != .completed { throw writer.error ?? WiggleError.decode }
     }
 
-    /// Sweep frames (in parallax order) → a gentle sway, crossfading between neighbours.
-    public static func writeSway(_ views: [CGImage], to url: URL, seconds: Double = 4) throws {
-        let w = views[0].width, h = views[0].height
+    /// The wiggle, timed like the reference camera's videos: each view held for 0.1 s and
+    /// played forward and back (1-2-3-4-3-2-1-2…), hard cuts, no blending. 20 fps, 2 frames
+    /// per view, 6 seconds.
+    public static func wiggleOrder(_ n: Int) -> [Int] {
+        n < 2 ? [0] : Array(0..<n) + Array((1..<(n - 1)).reversed())
+    }
+
+    public static func writeWiggle(_ views: [CGImage], to url: URL, seconds: Double = 6) throws {
+        let w = views[0].width - views[0].width % 2, h = views[0].height - views[0].height % 2
         let ci = views.map { CIImage(cgImage: $0) }
-        let fps: Int32 = 30
+        let order = wiggleOrder(views.count)
+        let fps: Int32 = 20, hold = 2
         let total = Int(seconds * Double(fps))
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
         try writeVideo(to: url, width: w, height: h, fps: fps, total: total) { f, pb in
-            let img = blend(ci, at: (swing(f, of: total) + 1) / 2)
+            let img = ci[order[(f / hold) % order.count]]
             wiggleContext.render(img, to: pb, bounds: CGRect(x: 0, y: 0, width: w, height: h), colorSpace: cs)
         }
-    }
-
-    /// The view at position t (0…1) along the frames: a crossfade of the two nearest.
-    public static func blend(_ views: [CIImage], at t: Double) -> CIImage {
-        let x = min(1, max(0, t)) * Double(views.count - 1)
-        let i = min(views.count - 2, Int(x)), fr = x - Double(i)
-        let f = CIFilter(name: "CIDissolveTransition")!
-        f.setValue(views[i], forKey: kCIInputImageKey)
-        f.setValue(views[i + 1], forKey: kCIInputTargetImageKey)
-        f.setValue(fr, forKey: kCIInputTimeKey)
-        return f.outputImage!.cropped(to: views[0].extent)
     }
 
     public static func writeJPEG(_ cg: CGImage, to url: URL, quality: Double = 0.92) {

@@ -11,6 +11,9 @@ struct PictureView: View {
     @State private var shareURL: URL?
     @State private var exporting = false
     @State private var dragging = false
+    @State private var mode: ViewMode = .wiggle
+
+    enum ViewMode: String, CaseIterable { case wiggle = "Wiggle", tilt = "Tilt" }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -30,7 +33,7 @@ struct PictureView: View {
         .onAppear {
             slider = job.strength
             Tilt.shared.start()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { withAnimation(.easeIn(duration: 0.5)) { showTiltHint = false } }
+            showTiltHint = false
         }
         .onDisappear { Tilt.shared.stop() }
         .sheet(item: $shareURL) { url in ShareSheet(items: [url]).presentationDetents([.medium, .large]) }
@@ -71,7 +74,9 @@ struct PictureView: View {
     private var picture: some View {
         GeometryReader { geo in
             ZStack {
-                if let scene = job.scene {
+                if mode == .wiggle && job.wiggleViews.count >= 2 {
+                    WiggleView(views: job.wiggleViews)
+                } else if let scene = job.scene {
                     DepthSceneView(scene: scene)
                 } else if job.frames.count >= 2 {
                     FramesTiltView(frames: job.frames, range: job.frameRange)
@@ -92,7 +97,7 @@ struct PictureView: View {
                         .position(x: p.x * geo.size.width, y: p.y * geo.size.height)
                         .transition(.opacity).allowsHitTesting(false)
                 }
-                if job.ready && showTiltHint {
+                if job.ready && showTiltHint && mode == .tilt {
                     VStack {
                         Spacer()
                         Label("Tilt your phone", systemImage: "iphone.gen3.radiowaves.left.and.right")
@@ -111,7 +116,7 @@ struct PictureView: View {
                 .onChanged { v in
                     guard job.ready else { return }
                     if hypot(v.translation.width, v.translation.height) > 8 { dragging = true }
-                    if dragging {
+                    if dragging && mode == .tilt {
                         Tilt.shared.drag = SIMD2(max(-1, min(1, v.translation.width / (geo.size.width * 0.45))),
                                                  max(-1, min(1, v.translation.height / (geo.size.width * 0.45))))
                     }
@@ -130,6 +135,18 @@ struct PictureView: View {
 
     private var controls: some View {
         VStack(spacing: 18) {
+            HStack(spacing: 8) {
+                ForEach(ViewMode.allCases, id: \.self) { m in
+                    Button { mode = m; if m == .tilt { showTiltHint = true; DispatchQueue.main.asyncAfter(deadline: .now() + 3) { withAnimation { showTiltHint = false } } } } label: {
+                        Text(m.rawValue)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(mode == m ? .black : .white)
+                            .padding(.horizontal, 16).frame(height: 32)
+                            .background(mode == m ? AnyShapeStyle(Palette.yellow) : AnyShapeStyle(Color.white.opacity(0.14)), in: Capsule())
+                    }
+                }
+                Spacer()
+            }
             HStack(spacing: 8) {
                 ForEach(LookStyle.allCases) { s in
                     Button { job.setStyle(s) } label: {

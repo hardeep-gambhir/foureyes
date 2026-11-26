@@ -18,7 +18,8 @@ final class Job: ObservableObject, Identifiable {
     @Published var placeholder: UIImage?
     @Published var scene: DepthScene?          // PHOTO
     @Published var frames: [UIImage] = []      // SWEEP, graded, parallax order
-    @Published var strength: Double = 0.4      // 0…1, the DEPTH slider
+    @Published private var photoViews: [UIImage] = []  // PHOTO: four lens positions, left to right
+    @Published var strength: Double = 0.35     // 0…1, the DEPTH slider
     @Published var style: LookStyle = .film
     @Published var marker: CGPoint?            // pivot, normalized, briefly shown after a tap
     @Published var note: String?
@@ -47,6 +48,28 @@ final class Job: ObservableObject, Identifiable {
     var zScale: Float { Float(0.04 + strength * 0.36) }
     var frameRange: Double { 0.3 + 0.7 * strength }
     var ready: Bool { scene != nil || frames.count >= 2 }
+
+    /// The four views the wiggle plays, like a four-lens camera's frames, left to right.
+    var wiggleViews: [UIImage] {
+        if kind == .photo { return photoViews }
+        guard frames.count >= 4 else { return frames }
+        // four evenly spaced views across the stretch the depth slider covers
+        let n = frames.count, r = frameRange
+        let lo = Double(n - 1) * (0.5 - r / 2), hi = Double(n - 1) * (0.5 + r / 2)
+        return (0..<4).map { frames[Int((lo + (hi - lo) * Double($0) / 3).rounded())] }
+    }
+    private var viewsGen = 0
+
+    /// Re-render the PHOTO wiggle views after anything about the scene changed.
+    private func refreshViews() {
+        guard let scene else { return }
+        viewsGen += 1; let g = viewsGen
+        Task {
+            let cgs = await Task.detached(priority: .userInitiated) { scene.views(count: 4, width: 1080) }.value
+            guard g == viewsGen else { return }
+            photoViews = cgs.map { UIImage(cgImage: $0) }
+        }
+    }
     var canRepin: Bool { kind == .photo || clip != nil }
 
     // MARK: new pictures
@@ -68,7 +91,7 @@ final class Job: ObservableObject, Identifiable {
         kind = m?.kind == "sweep" ? .sweep : .photo
         dir = capture.dir
         meta = m
-        strength = m?.strength ?? 0.4
+        strength = m?.strength ?? 0.35
         style = LookStyle(rawValue: m?.style ?? "") ?? .film
         placeholder = UIImage(contentsOfFile: capture.thumb.path)
         Task {
@@ -94,6 +117,7 @@ final class Job: ObservableObject, Identifiable {
         if m.source == .estimated { note = "No depth in this photo, so the 3D is a guess from the subject's outline." }
         let tex = await grade(m, style)
         scene = DepthScene(model: m, textures: tex, zScale: zScale, pivot: pivot)
+        refreshViews()
         busy = false
         if isNew {
             let d = Gallery.newDir()
@@ -196,6 +220,7 @@ final class Job: ObservableObject, Identifiable {
     func setStrength(_ s: Double) {
         strength = s
         scene?.set(zScale: zScale, pivot: pivot)
+        refreshViews()
         persist(thumb: nil)
     }
 
@@ -208,6 +233,7 @@ final class Job: ObservableObject, Identifiable {
                 let tex = await grade(m, s)
                 guard g == gen else { return }
                 scene?.set(textures: tex)
+                refreshViews()
                 persist(thumb: tex.full)
             } else if !rawFrames.isEmpty {
                 let raw = rawFrames, ref = aligned?.ref
@@ -228,6 +254,7 @@ final class Job: ObservableObject, Identifiable {
             pivotPoint = n
             pivot = m.depthAt(n)
             scene?.set(zScale: zScale, pivot: pivot)
+            refreshViews()
             persist(thumb: nil)
         case .sweep:
             guard let clip, let al = aligned, let pick else { return }
@@ -249,18 +276,12 @@ final class Job: ObservableObject, Identifiable {
 
     // MARK: sharing
 
-    /// The picture as a short swaying video, for places that can't tilt it.
+    /// The picture as a wiggle video in the reference camera's format, for sharing.
     func swayVideo() async -> URL? {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("FourEyes-\(Int(Date().timeIntervalSince1970)).mp4")
-        if let scene {
-            return await Task.detached { (try? scene.writeSway(to: url)) != nil ? url : nil }.value
-        }
-        guard frames.count >= 2 else { return nil }
-        // only the stretch the slider covers
-        let n = frames.count, r = frameRange
-        let lo = Int((Double(n - 1) * (0.5 - r / 2)).rounded()), hi = Int((Double(n - 1) * (0.5 + r / 2)).rounded())
-        let cgs = frames[max(0, lo)...min(n - 1, max(lo + 1, hi))].compactMap(\.cgImage)
-        return await Task.detached { (try? Exporter.writeSway(Array(cgs), to: url)) != nil ? url : nil }.value
+        let cgs = wiggleViews.compactMap(\.cgImage)
+        guard cgs.count >= 2 else { return nil }
+        return await Task.detached { (try? Exporter.writeWiggle(cgs, to: url)) != nil ? url : nil }.value
     }
 
     func saveVideoToPhotos() async {
