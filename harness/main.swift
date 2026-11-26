@@ -140,5 +140,28 @@ case "depth":
     // bitmap rows are top-first; CIImage is bottom-up, so flip for viewing
     write(dimg, "\(out)/depth.jpg")
 
+case "render":
+    // harness render <photo> <outDir> [strength] [film|clean] : the PHOTO 3D scene at five tilts,
+    // the textures, and how far the subject moved between the extreme tilts (should be ~0)
+    let data = try! Data(contentsOf: URL(fileURLWithPath: args[2])); let out = args[3]
+    let strength = args.count > 4 ? Double(args[4])! : 0.4
+    let style: LookStyle = args.count > 5 && args[5] == "clean" ? .clean : .film
+    try? FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
+    var t0 = Date()
+    guard let m = DepthBuilder.build(data: data) else { print("no model"); exit(1) }
+    print("build \(String(format: "%.2f", Date().timeIntervalSince(t0)))s source \(m.source) matte \(m.matte != nil) subject \(m.subjectDepth)")
+    t0 = Date()
+    let tex = DepthBuilder.textures(m, graded: FilmLook.apply([m.color], style: style)[0])
+    print("textures \(String(format: "%.2f", Date().timeIntervalSince(t0)))s")
+    Exporter.writeJPEG(tex.back, to: URL(fileURLWithPath: "\(out)/back.jpg"))
+    if let f = tex.front { Exporter.writeJPEG(f, to: URL(fileURLWithPath: "\(out)/front.jpg")) }
+    let sc = DepthScene(model: m, textures: tex, zScale: Float(0.04 + strength * 0.36), pivot: m.subjectDepth)
+    let r = sc.renderer()
+    for (k, tx) in [-1.0, -0.5, 0, 0.5, 1].enumerated() {
+        let cg = sc.snapshot(r, tilt: SIMD2(tx, 0), width: 720)!
+        Exporter.writeJPEG(cg, to: URL(fileURLWithPath: "\(out)/tilt\(k).jpg"))
+    }
+    try! sc.writeSway(to: URL(fileURLWithPath: "\(out)/sway.mp4"), width: 720)
+
 default: print("unknown")
 }

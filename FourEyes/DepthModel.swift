@@ -1,10 +1,12 @@
 // DepthModel: a photo plus a depth grid, ready to become a 3D surface you can tilt.
 //
-// Depth comes from, in order of preference:
-//  1. the dual camera's disparity map (PHOTO mode, or any Portrait photo from the library),
-//     with its edges snapped to the person matte when the photo has one;
-//  2. for a plain photo, Vision's subject mask: the subject stands forward of a background
-//     that recedes toward the top of the frame. Coarser, but any picture gets some 3D.
+// It is built the way a multi-lens camera's views look: the subject is cut out at full
+// resolution and stays put, and the background moves behind it. Nothing ever stretches across
+// the subject's outline, because the outline is a matte, not a fold in a mesh.
+//
+// The subject comes from the person matte (Portrait photos, PHOTO mode) or Vision's subject
+// mask. Background depth comes from the dual camera's disparity map, or for a plain photo,
+// a floor that comes toward the camera at the bottom of the frame.
 //
 // Depth values are 0 (far) … 1 (near). Coordinates are top-left normalized unless noted.
 
@@ -22,11 +24,13 @@ public struct DepthModel {
     public var subjectDepth: Float   // depth of the main subject (matte / mask / face), for the default pivot
     public var subjectPoint: CGPoint // where that subject is, normalized
     public var photoCrop: CGRect     // the 4:5 crop inside the original photo, normalized top-left
-    /// Two layers, so tilting reveals background instead of smearing the subject's edge:
-    public var backDepth: [Float] = []   // depth with near things flattened into what's behind them
-    public var frontAlpha: [Float] = []  // 0 where the front surface would stretch across an edge
-    public var backFill: [Float] = []    // 1 where the back layer's colour must be filled in
-    public var backSource: [Float] = []  // 1 on pixels that are background, the only ones to fill from
+    /// The subject, cut out at full resolution (0…1, same extent as `color`). It is drawn as its
+    /// own flat layer, so its outline is the photo's own pixels and never stretches. Nil when the
+    /// photo has no clear subject; then the whole picture is one surface.
+    public var matte: CIImage?
+    /// Depth of everything behind the subject, with the subject's area filled in from around it
+    /// and smoothed, so the background surface has no tears.
+    public var backDepth: [Float] = []
 
     /// A point in the original photo (normalized top-left) → the same point in this picture.
     public func pointFromPhoto(_ q: CGPoint) -> CGPoint {
@@ -46,8 +50,10 @@ public struct DepthModel {
 }
 
 public struct DepthTextures {
-    public var front: CGImage, back: CGImage, backdrop: CGImage
-    public var full: CGImage    // the graded picture itself, for thumbnails
+    public var front: CGImage?       // the subject with the matte as alpha
+    public var back: CGImage         // the picture with the subject painted out
+    public var backdrop: CGImage
+    public var full: CGImage         // the graded picture itself, for thumbnails
 }
 
 public enum DepthBuilder {
@@ -60,23 +66,22 @@ public enum DepthBuilder {
         let iw = min(ext.width, ext.height * aspect), ih = iw / aspect
         let crop = CGRect(x: ext.midX - iw / 2, y: ext.midY - ih / 2, width: iw, height: ih)
         let s = outWidth / iw
-        let color = photo.cropped(to: crop)
-            .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
-            .transformed(by: CGAffineTransform(scaleX: s, y: s))
-            .cropped(to: CGRect(x: 0, y: 0, width: outWidth.rounded(), height: (outWidth / aspect).rounded()))
+        let outRect = CGRect(x: 0, y: 0, width: outWidth.rounded(), height: (outWidth / aspect).rounded())
+        /// Any image with the photo's framing (any resolution) → the 4:5 crop at `scale` × output size.
+        func place(_ img: CIImage, scale: CGFloat) -> CIImage {
+            let im = img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
+            return im.transformed(by: CGAffineTransform(scaleX: ext.width / im.extent.width, y: ext.height / im.extent.height))
+                .cropped(to: crop)
+                .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
+                .transformed(by: CGAffineTransform(scaleX: s * scale, y: s * scale))
+        }
+        let color = place(photo, scale: 1).cropped(to: outRect)
 
         let cropN = CGRect(x: crop.minX / ext.width, y: (ext.height - crop.maxY) / ext.height,
                            width: crop.width / ext.width, height: crop.height / ext.height)
         let gw = gridWidth, gh = Int((CGFloat(gw) / aspect).rounded())
-        /// Any auxiliary image (any resolution, same framing as the photo) → the grid, row 0 = top.
         func grid(_ img: CIImage, blur: Float) -> [Float] {
-            let im = img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
-            let sx = ext.width / im.extent.width, sy = ext.height / im.extent.height
-            let gs = CGFloat(gw) / iw
-            var g = im.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
-                .cropped(to: crop)
-                .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
-                .transformed(by: CGAffineTransform(scaleX: gs, y: gs))
+            var g = place(img, scale: CGFloat(gw) / outWidth)
             if blur > 0 {
                 let b = CIFilter.gaussianBlur(); b.inputImage = g.clampedToExtent(); b.radius = blur
                 g = b.outputImage!
@@ -86,67 +91,131 @@ public enum DepthBuilder {
             return out
         }
 
+        // The subject: the person matte if the photo has one (hair-level edges), otherwise
+        // Vision's subject mask. Upscaled smoothly, then given a crisp edge with ~1 px of
+        // antialiasing, so there is no soft halo.
+        var matteSrc: CIImage? = CIImage(data: data, options: [.auxiliaryPortraitEffectsMatte: true, .applyOrientationProperty: true])
+        if let m = matteSrc, coverage(grid(m, blur: 0)) < 0.01 { matteSrc = nil }
+        if matteSrc == nil { matteSrc = subjectMask(photo) }
+        var matte: CIImage? = nil
+        var mg: [Float]? = nil
+        if let ms = matteSrc {
+            let g = grid(ms, blur: 0)
+            if coverage(g) > 0.01 && coverage(g) < 0.9 {
+                mg = g
+                matte = crisp(place(ms, scale: 1).clampedToExtent().cropped(to: outRect))
+            }
+        }
+
+        var d: [Float]
+        var source = DepthModel.Source.camera
         if let disp = CIImage(data: data, options: [.auxiliaryDisparity: true, .applyOrientationProperty: true]) {
-            var d = grid(disp, blur: 0.8)
+            d = grid(disp, blur: 0.8)
             let fin = d.filter { $0.isFinite }
             guard !fin.isEmpty else { return nil }
             let lo = percentile(fin, 0.02), hi = percentile(fin, 0.98), span = max(1e-6, hi - lo)
             for i in d.indices { d[i] = d[i].isFinite ? min(1, max(0, (d[i] - lo) / span)) : 0 }
-            var subj: Float = percentile(d, 0.8)
-            var subjPt = CGPoint(x: 0.5, y: 0.45)
-            // the person matte has hair-level edges; the disparity map doesn't
-            if let matte = CIImage(data: data, options: [.auxiliaryPortraitEffectsMatte: true, .applyOrientationProperty: true]) {
-                let m = grid(matte, blur: 0.5)
-                let inside = d.indices.filter { m[$0] > 0.5 }
-                if inside.count > d.count / 100 {
-                    subj = percentile(inside.map { d[$0] }, 0.6)
-                    subjPt = centroid(inside, gw: gw, gh: gh)
-                    for i in d.indices { let w = min(1, max(0, m[i])); d[i] = d[i] * (1 - w) + max(d[i], subj) * w }
-                }
+        } else {
+            // No depth: a floor that comes toward the camera at the bottom of the frame.
+            source = .estimated
+            d = [Float](repeating: 0, count: gw * gh)
+            for y in 0..<gh {
+                let t = Float(y) / Float(gh - 1)
+                for x in 0..<gw { d[y * gw + x] = 0.1 + 0.35 * pow(t, 1.6) }
             }
-            d = refineEdges(d, gw: gw, gh: gh)
-            var model = DepthModel(color: color, depth: d, gw: gw, gh: gh, source: .camera, subjectDepth: subj, subjectPoint: subjPt, photoCrop: cropN)
-            layers(&model)
-            return model
         }
 
-        // No depth: subject mask over a receding background.
-        var d = [Float](repeating: 0, count: gw * gh)
-        for y in 0..<gh {
-            let t = Float(y) / Float(gh - 1)
-            for x in 0..<gw { d[y * gw + x] = 0.1 + 0.35 * pow(t, 1.6) }
-        }
-        var subj: Float = 0.5, subjPt = CGPoint(x: 0.5, y: 0.5)
-        if let mask = subjectMask(photo) {
-            let m = grid(mask, blur: 1.2)
+        var subj: Float = percentile(d, 0.8)
+        var subjPt = CGPoint(x: 0.5, y: 0.45)
+        var hole = [Bool](repeating: false, count: gw * gh)
+        if let m = mg {
             let inside = d.indices.filter { m[$0] > 0.5 }
-            if !inside.isEmpty { subjPt = centroid(inside, gw: gw, gh: gh) }
-            for i in d.indices { let w = min(1, max(0, m[i])); d[i] = d[i] * (1 - w) + 0.85 * w }
-            subj = 0.85
+            if !inside.isEmpty {
+                subjPt = centroid(inside, gw: gw, gh: gh)
+                subj = source == .camera ? percentile(inside.map { d[$0] }, 0.5) : 0.85
+                if source == .estimated { for i in inside { d[i] = subj } }
+            }
+            let grown = filter(m, gw: gw, gh: gh, r: 2, op: max)
+            for i in hole.indices { hole[i] = grown[i] > 0.1 }
         }
-        d = refineEdges(d, gw: gw, gh: gh)
-        var model = DepthModel(color: color, depth: d, gw: gw, gh: gh, source: .estimated, subjectDepth: subj, subjectPoint: subjPt, photoCrop: cropN)
-        layers(&model)
+        // background depth: subject area filled from around it, then smoothed so it can't tear
+        var back = pushPull(d, weight: hole.map { $0 ? 0 : 1 }, w: gw, h: gh, channels: 1)
+        if mg != nil { for i in back.indices where hole[i] { back[i] = min(back[i], subj) } }
+        back = box(box(back, gw: gw, gh: gh, r: 3), gw: gw, gh: gh, r: 3)
+
+        var model = DepthModel(color: color, depth: d, gw: gw, gh: gh, source: source, subjectDepth: subj, subjectPoint: subjPt, photoCrop: cropN)
+        model.matte = matte
+        model.backDepth = back
         return model
     }
 
-    /// Split into a front surface and a back surface. The back surface is the depth with near
-    /// things flattened into whatever surrounds them (a min filter wider than a head), and its
-    /// colour is filled in where those near things were. The front surface fades out wherever it
-    /// sits just behind a big step up in depth, which is exactly where it would stretch.
-    static func layers(_ m: inout DepthModel) {
-        let gw = m.gw, gh = m.gh, d = m.depth
-        let r = max(8, gw / 18)
-        let lo = filter(d, gw: gw, gh: gh, r: r, op: min)
-        var back = d.indices.map { d[$0] - lo[$0] < 0.05 ? d[$0] : lo[$0] }
-        back = box(box(back, gw: gw, gh: gh, r: 3), gw: gw, gh: gh, r: 3)
-        for i in back.indices { back[i] = min(back[i], d[i]) }
-        let hi = filter(d, gw: gw, gh: gh, r: 3, op: max)
-        func smooth(_ a: Float, _ b: Float, _ x: Float) -> Float { let t = min(1, max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t) }
-        m.backDepth = back
-        m.frontAlpha = d.indices.map { 1 - smooth(0.04, 0.12, hi[$0] - d[$0]) }
-        m.backFill = d.indices.map { smooth(0.03, 0.10, d[$0] - back[$0]) }
-        m.backSource = d.indices.map { 1 - smooth(0.02, 0.06, d[$0] - lo[$0]) }
+    static func coverage(_ g: [Float]) -> Float {
+        Float(g.filter { $0 > 0.5 }.count) / Float(max(1, g.count))
+    }
+
+    /// Soft matte → crisp edge: a steep curve around 0.5 keeps about a pixel of antialiasing.
+    static func crisp(_ m: CIImage) -> CIImage {
+        let k: CGFloat = 4   // slope; 0.375…0.625 → 0…1
+        return m.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: k, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: k, y: 0, z: 0, w: 0),
+            "inputBVector": CIVector(x: k, y: 0, z: 0, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            "inputBiasVector": CIVector(x: 0.5 - k * 0.5, y: 0.5 - k * 0.5, z: 0.5 - k * 0.5, w: 0)])
+            .applyingFilter("CIColorClamp")
+    }
+
+    /// Fill where weight is 0 from the surroundings: average down a pyramid, then blend back up,
+    /// so a gap takes the colour of what borders it, smoothly, at any size.
+    static func pushPull(_ v: [Float], weight: [Float], w: Int, h: Int, channels c: Int) -> [Float] {
+        var levels: [(v: [Float], wt: [Float], w: Int, h: Int)] = []
+        var cv = [Float](repeating: 0, count: v.count)
+        for i in 0..<(w * h) { for k in 0..<c { cv[i * c + k] = v[i * c + k] * weight[i] } }
+        levels.append((cv, weight, w, h))
+        while levels.last!.w > 1 || levels.last!.h > 1 {
+            let L = levels.last!
+            let nw = (L.w + 1) / 2, nh = (L.h + 1) / 2
+            var nv = [Float](repeating: 0, count: nw * nh * c), nwt = [Float](repeating: 0, count: nw * nh)
+            for y in 0..<nh { for x in 0..<nw {
+                var n: Float = 0
+                for yy in (2 * y)..<min(L.h, 2 * y + 2) { for xx in (2 * x)..<min(L.w, 2 * x + 2) {
+                    let j = yy * L.w + xx
+                    nwt[y * nw + x] += L.wt[j]
+                    for k in 0..<c { nv[(y * nw + x) * c + k] += L.v[j * c + k] }
+                    n += 1
+                } }
+                nwt[y * nw + x] /= n
+                for k in 0..<c { nv[(y * nw + x) * c + k] /= n }
+            } }
+            levels.append((nv, nwt, nw, nh))
+        }
+        // coarsest: plain average
+        var est = [Float](repeating: 0, count: c)
+        let top = levels.last!
+        for k in 0..<c { est[k] = top.wt[0] > 0 ? top.v[k] / top.wt[0] : 0 }
+        var up = est, uw = 1, uh = 1
+        for li in Swift.stride(from: levels.count - 2, through: 0, by: -1) {
+            let L = levels[li]
+            var out = [Float](repeating: 0, count: L.w * L.h * c)
+            for y in 0..<L.h {
+                let fy = max(0, min(Float(uh - 1), (Float(y) + 0.5) / 2 - 0.5))
+                let y0 = Int(fy), y1 = min(uh - 1, y0 + 1), ty = fy - Float(y0)
+                for x in 0..<L.w {
+                    let fx = max(0, min(Float(uw - 1), (Float(x) + 0.5) / 2 - 0.5))
+                    let x0 = Int(fx), x1 = min(uw - 1, x0 + 1), tx = fx - Float(x0)
+                    let i = y * L.w + x
+                    let a = min(1, L.wt[i])
+                    for k in 0..<c {
+                        let u = (up[(y0 * uw + x0) * c + k] * (1 - tx) + up[(y0 * uw + x1) * c + k] * tx) * (1 - ty)
+                              + (up[(y1 * uw + x0) * c + k] * (1 - tx) + up[(y1 * uw + x1) * c + k] * tx) * ty
+                        let own = L.wt[i] > 1e-6 ? L.v[i * c + k] / L.wt[i] : u
+                        out[i * c + k] = own * a + u * (1 - a)
+                    }
+                }
+            }
+            up = out; uw = L.w; uh = L.h
+        }
+        return up
     }
 
     static func filter(_ v: [Float], gw: Int, gh: Int, r: Int, op: (Float, Float) -> Float) -> [Float] {
@@ -179,91 +248,59 @@ public enum DepthBuilder {
         return b
     }
 
-    /// The three textures a depth picture needs, from its graded colour:
-    /// front (colour with the fade-out as alpha), back (colour with near things painted out
-    /// from their surroundings), and a small blurred backdrop for the frame edges.
+    /// The textures a depth picture needs, from its graded colour: the subject cut out with
+    /// its matte, the background with the subject painted out, and a blurred backdrop for the
+    /// frame edges.
     public static func textures(_ m: DepthModel, graded g: CIImage) -> DepthTextures {
         let ext = g.extent
-        func gridImage(_ v: [Float]) -> CIImage {
-            let bytes = Data(v.map { UInt8(max(0, min(255, $0 * 255))) })
-            let img = CIImage(bitmapData: bytes, bytesPerRow: m.gw, size: CGSize(width: m.gw, height: m.gh), format: .L8, colorSpace: nil)
-            return img.transformed(by: CGAffineTransform(scaleX: ext.width / CGFloat(m.gw), y: ext.height / CGFloat(m.gh)))
-                .clampedToExtent().cropped(to: ext)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        var front: CGImage? = nil
+        var back = g
+        if let matte = m.matte {
+            let clear = CIImage(color: .clear).cropped(to: ext)
+            let f = g.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: clear, kCIInputMaskImageKey: matte])
+            front = wiggleContext.createCGImage(f, from: ext, format: .RGBA8, colorSpace: cs)
+            back = fillBehind(g, matte: matte)
         }
-        let clear = CIImage(color: .clear).cropped(to: ext)
-        let front = g.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: clear, kCIInputMaskImageKey: gridImage(m.frontAlpha)])
-        let back = fillBack(m, graded: g)
         let small = g.transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25))
         let b = CIFilter.gaussianBlur(); b.inputImage = small.clampedToExtent(); b.radius = 10
-        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-        return DepthTextures(front: wiggleContext.createCGImage(front, from: ext, format: .RGBA8, colorSpace: cs)!,
+        return DepthTextures(front: front,
                              back: wiggleContext.createCGImage(back, from: ext, format: .RGBA8, colorSpace: cs)!,
                              backdrop: wiggleContext.createCGImage(b.outputImage!.cropped(to: small.extent), from: small.extent, format: .RGBA8, colorSpace: cs)!,
                              full: wiggleContext.createCGImage(g, from: ext, format: .RGBA8, colorSpace: cs)!)
     }
 
-    /// The back layer's colour: near things painted out. Revealed background is mostly revealed
-    /// sideways, so each row is filled by extending the nearest background pixel on the far side
-    /// of the edge into the gap, then the fill is softened so it doesn't look streaky.
-    static func fillBack(_ m: DepthModel, graded g: CIImage) -> CIImage {
+    /// The background with the subject painted out. Only a thin strip of it is ever seen (what
+    /// the subject uncovers as you tilt), so a smooth fill from the bordering background is
+    /// enough. The subject's area is grown a little first, so no fringe of the subject's own
+    /// colour leaks into the fill.
+    static func fillBehind(_ g: CIImage, matte: CIImage) -> CIImage {
         let ext = g.extent
         let W = Int(ext.width), H = Int(ext.height)
-        var px = [UInt8](repeating: 0, count: W * H * 4)
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-        wiggleContext.render(g, toBitmap: &px, rowBytes: W * 4, bounds: ext, format: .RGBA8, colorSpace: cs)
-        var out = px
-        var fillMask = [UInt8](repeating: 0, count: W * H)
-        let gw = m.gw, gh = m.gh
-        var left = [Int](repeating: -1, count: W), right = [Int](repeating: -1, count: W)
-        var fill = [Float](repeating: 0, count: W), src = [Bool](repeating: false, count: W), dep = [Float](repeating: 0, count: W)
-        for y in 0..<H {
-            let gy = min(gh - 1, y * gh / H)
-            for x in 0..<W {
-                let gx = min(gw - 1, x * gw / W)
-                let k = gy * gw + gx
-                fill[x] = m.backFill[k]; src[x] = m.backSource[k] > 0.5 && m.backFill[k] < 0.2; dep[x] = m.depth[k]
-            }
-            var last = -1
-            for x in 0..<W { if src[x] { last = x }; left[x] = last }
-            last = -1
-            for x in Swift.stride(from: W - 1, through: 0, by: -1) { if src[x] { last = x }; right[x] = last }
-            for x in 0..<W where fill[x] > 0.02 {
-                let l = left[x], r = right[x]
-                var s = -1
-                if l >= 0 && r >= 0 { s = dep[l] <= dep[r] ? l : r } else { s = max(l, r) }
-                guard s >= 0 else { continue }
-                let w = fill[x]
-                let di = (y * W + x) * 4, si = (y * W + s) * 4
-                for c in 0..<3 { out[di + c] = UInt8(Float(px[di + c]) * (1 - w) + Float(px[si + c]) * w) }
-                fillMask[y * W + x] = UInt8(w * 255)
-            }
-        }
-        let filled = CIImage(bitmapData: Data(out), bytesPerRow: W * 4, size: ext.size, format: .RGBA8, colorSpace: cs)
-        let mask = CIImage(bitmapData: Data(fillMask), bytesPerRow: W, size: ext.size, format: .L8, colorSpace: nil)
-        // soften only the filled part: mostly vertically, where row-by-row filling leaves streaks
-        let soft = filled.clampedToExtent()
-            .applyingFilter("CIMotionBlur", parameters: [kCIInputRadiusKey: ext.height * 0.012, kCIInputAngleKey: Double.pi / 2])
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: ext.width * 0.003])
-            .cropped(to: ext)
-        return soft.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: filled, kCIInputMaskImageKey: mask])
-    }
-
-    /// Grow near regions by one cell (so the stretch at an edge falls on background pixels, not
-    /// on the subject's outline), then soften so edges don't stair-step.
-    static func refineEdges(_ d: [Float], gw: Int, gh: Int) -> [Float] {
-        var g = d
-        for y in 0..<gh { for x in 0..<gw {
-            var m = d[y * gw + x]
-            for yy in max(0, y - 1)...min(gh - 1, y + 1) { for xx in max(0, x - 1)...min(gw - 1, x + 1) { m = max(m, d[yy * gw + xx]) } }
-            g[y * gw + x] = m
-        } }
-        var o = g
-        for y in 0..<gh { for x in 0..<gw {
-            var s: Float = 0, n: Float = 0
-            for yy in max(0, y - 1)...min(gh - 1, y + 1) { for xx in max(0, x - 1)...min(gw - 1, x + 1) { s += g[yy * gw + xx]; n += 1 } }
-            o[y * gw + x] = s / n
-        } }
-        return o
+        // work at half size: the fill is smooth anyway
+        let hs: CGFloat = 0.5
+        let w = Int((CGFloat(W) * hs).rounded()), h = Int((CGFloat(H) * hs).rounded())
+        let sm = CGAffineTransform(scaleX: CGFloat(w) / CGFloat(W), y: CGFloat(h) / CGFloat(H))
+        let grown = matte.transformed(by: sm).clampedToExtent()
+            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: max(3, CGFloat(w) * 0.006)])
+        var mk = [UInt8](repeating: 0, count: w * h)
+        wiggleContext.render(grown, toBitmap: &mk, rowBytes: w, bounds: CGRect(x: 0, y: 0, width: w, height: h), format: .L8, colorSpace: nil)
+        var px = [Float](repeating: 0, count: w * h * 4)
+        wiggleContext.render(g.transformed(by: sm), toBitmap: &px, rowBytes: w * 16, bounds: CGRect(x: 0, y: 0, width: w, height: h), format: .RGBAf, colorSpace: cs)
+        var rgb = [Float](repeating: 0, count: w * h * 3)
+        for i in 0..<(w * h) { for k in 0..<3 { rgb[i * 3 + k] = px[i * 4 + k] } }
+        let wt = mk.map { $0 > 5 ? Float(0) : Float(1) }
+        let filled = pushPull(rgb, weight: wt, w: w, h: h, channels: 3)
+        var outPx = [Float](repeating: 1, count: w * h * 4)
+        for i in 0..<(w * h) { for k in 0..<3 { outPx[i * 4 + k] = filled[i * 3 + k] } }
+        let fillImg = CIImage(bitmapData: Data(bytes: outPx, count: outPx.count * 4), bytesPerRow: w * 16,
+                              size: CGSize(width: w, height: h), format: .RGBAf, colorSpace: cs)
+            .transformed(by: sm.inverted()).clampedToExtent().cropped(to: ext)
+        // the fill replaces the picture only inside the grown subject, with a soft seam
+        let seam = matte.applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: max(3, CGFloat(W) * 0.004)])
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 2]).cropped(to: ext)
+        return fillImg.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: g, kCIInputMaskImageKey: seam])
     }
 
     static func centroid(_ idx: [Int], gw: Int, gh: Int) -> CGPoint {

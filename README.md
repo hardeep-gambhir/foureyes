@@ -6,7 +6,7 @@ An iPhone camera for 3D pictures you hold in your hand. Take a picture, then til
 
 **PHOTO** (the default). One photo from the dual camera, with its depth map and person matte. The app turns it into a 3D surface and orbits a virtual camera around the subject's depth as you tilt. It works on people who won't hold still, because it's a single instant.
 
-**SWEEP.** Slide the phone sideways for about a second. The app finds the stillest stretch of the slide, picks 16 frames evenly spaced in parallax, and pins the subject on the same pixel in all of them. Tilting moves through those real views, so edges and occlusions are what the lens actually saw. It's best for things that hold still.
+**SWEEP.** Slide the phone sideways for about a second. The app finds the stillest stretch of the slide, picks 16 frames evenly spaced in parallax, and pins the subject on the same pixel in all of them. Tilting steps through those real views (never blending two, which would double every edge), so edges and occlusions are what the lens actually saw. It's best for things that hold still.
 
 The library button opens any Portrait photo (it uses the saved depth), any plain photo (Vision's subject mask stands in for depth), or any video (treated as a sweep).
 
@@ -14,12 +14,14 @@ Every picture is kept in the in-app gallery (bottom-left thumbnail), so you can 
 
 ## How a PHOTO becomes 3D
 
-`DepthModel.swift` and `Parallax3D.swift`.
+`DepthModel.swift` and `DepthScene.swift`.
 
-1. Crop to 4:5. Resample the disparity onto a 240×300 grid and normalize it. Where the photo has a person matte, snap the person's depth edges to it.
-2. Grow near regions by one cell and soften, so the stretch at an edge falls on background pixels rather than on a face's outline.
-3. Build two layers. The back layer flattens near things into whatever surrounds them, and its colour is filled in by extending the nearest background pixels sideways (reveals happen sideways). The front layer fades to transparent where it would stretch across a depth step.
-4. SceneKit draws both as displaced meshes, with the subject's depth at z = 0. Tilt moves the camera on a small arc that keeps looking at that point. That's why the subject stays still.
+The target is the look of a multi-lens film camera (the RETO and Nishika wigglegrams on hudzah.com). Those are four real photos taken at the same instant, lined up on the subject. The subject's outline is perfectly clean because nothing is invented, and the background moves only 1–4% of the frame width from one end to the other. A single phone photo can't give real side views, so the app copies the parts that make them look right:
+
+1. **The subject is a cut-out, not a fold in a mesh.** The person matte (or Vision's subject mask) is upscaled to full resolution and given a crisp edge with about a pixel of antialiasing. The subject is drawn as a flat layer with that matte, so its outline is the photo's own pixels and never stretches or feathers.
+2. **The background is the picture with the subject painted out,** filled from what borders it (a push-pull pyramid on the area just outside the matte, so no fringe of the subject leaks in). It sits on a smoothed depth surface from the disparity map, with no tears.
+3. **The camera looks through a window.** Tilting slides the camera sideways with an off-axis projection locked to the picture frame at the subject's depth, so the subject stays exactly where it is, pixel for pixel, and the background slides behind it.
+4. **The movement is small.** At the default depth the background moves about 3% of the width end to end, the same range as the reference camera. Only a thin strip behind the subject is ever uncovered.
 
 Tilt comes from Core Motion gravity, smoothed. The neutral position drifts toward however you're holding the phone over a few seconds. Dragging on the picture works too, and is the only input in the simulator.
 
@@ -58,9 +60,10 @@ In the simulator, launch with `-open <path>` (Debug builds) to open a photo or v
 ## Harness
 
 ```
-cd harness && swiftc -O -o harness main.swift ../FourEyes/WiggleEngine.swift ../FourEyes/FilmLook.swift ../FourEyes/Exporter.swift ../FourEyes/DepthModel.swift
+cd harness && swiftc -O -o harness main.swift ../FourEyes/WiggleEngine.swift ../FourEyes/FilmLook.swift ../FourEyes/Exporter.swift ../FourEyes/DepthModel.swift ../FourEyes/DepthScene.swift
 ./harness run <video> <outDir> [subjX subjY] [strength] [count] [film|clean]
 ./harness depth <photo> <outDir>                  # depth grid, subject depth, graded colour
+./harness render <photo> <outDir> [strength] [film|clean]  # PHOTO 3D at five tilts, textures, sway video
 ./harness stability <outDir> pivotX pivotY       # subject drift of every view against the middle one
 ./harness synth <bg.jpg> <fg.jpg> <out.mov>      # fake sweep with known parallax and roll
 ./harness calibrate <image>                      # flow sign and scale check

@@ -18,7 +18,7 @@ final class Job: ObservableObject, Identifiable {
     @Published var placeholder: UIImage?
     @Published var scene: DepthScene?          // PHOTO
     @Published var frames: [UIImage] = []      // SWEEP, graded, parallax order
-    @Published var strength: Double = 0.5      // 0…1, the DEPTH slider
+    @Published var strength: Double = 0.4      // 0…1, the DEPTH slider
     @Published var style: LookStyle = .film
     @Published var marker: CGPoint?            // pivot, normalized, briefly shown after a tap
     @Published var note: String?
@@ -42,7 +42,9 @@ final class Job: ObservableObject, Identifiable {
     private var subjectA = CGPoint.zero
     private var anchor = 0
 
-    var zScale: Float { Float(0.12 + strength * 0.9) }
+    /// Depth slider → how far the background sits behind the subject. At the default, the
+    /// background moves about 3% of the width end to end, in the range of a real multi-lens camera.
+    var zScale: Float { Float(0.04 + strength * 0.36) }
     var frameRange: Double { 0.3 + 0.7 * strength }
     var ready: Bool { scene != nil || frames.count >= 2 }
     var canRepin: Bool { kind == .photo || clip != nil }
@@ -66,7 +68,7 @@ final class Job: ObservableObject, Identifiable {
         kind = m?.kind == "sweep" ? .sweep : .photo
         dir = capture.dir
         meta = m
-        strength = m?.strength ?? 0.5
+        strength = m?.strength ?? 0.4
         style = LookStyle(rawValue: m?.style ?? "") ?? .film
         placeholder = UIImage(contentsOfFile: capture.thumb.path)
         Task {
