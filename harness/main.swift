@@ -1,7 +1,7 @@
 // Mac harness for the wiggle engine. Same source files as the app.
 //   harness calibrate <image>
 //   harness synth <bgImage> <fgImage> <out.mp4>      fake sweep: far bg, near fg card, hand roll + shake
-//   harness run <video> <outDir> [subjX subjY] [strength] [start] [style]
+//   harness run <video> <outDir> [subjX subjY] [strength] [start]
 //   harness stability <outDir>                         measures subject jitter across the 4 views
 
 import Foundation
@@ -74,13 +74,12 @@ case "synth":
     print("wrote \(url.path); the subject (fg card) centre starts near x=0.5 y=0.58 (top-left normalized)")
 
 case "run":
-    // harness run <video> <outDir> [subjX subjY] [strength] [count] [style]
+    // harness run <video> <outDir> [subjX subjY] [strength] [count]
     let url = URL(fileURLWithPath: args[2]); let out = args[3]
     try? FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
     let sx = args.count > 5 ? Double(args[4])! : 0.5, sy = args.count > 5 ? Double(args[5])! : 0.5
     let strength = args.count > 6 ? Double(args[6])! : 0.06
     let count = args.count > 7 ? Int(args[7])! : 12
-    let style = args.count > 8 ? LookStyle(rawValue: args[8].capitalized) ?? .film : .film
     let t0 = Date()
     let sem = DispatchSemaphore(value: 0)
     var clipOpt: SweepClip?
@@ -102,7 +101,7 @@ case "run":
     let al = Aligner.align(clip, an, pick)
     print("align \(String(format: "%.2f", Date().timeIntervalSince(t2)))s onFace \(al.onFace) pivot \(al.pivotInOutput) crop \(al.crop.size)")
     let t3 = Date()
-    let cgs = Exporter.renderCG(FilmLook.apply(al.images, style: style, ref: al.ref))
+    let cgs = Exporter.renderCG(FilmLook.apply(al.images, ref: al.ref))
     print("grade+render \(String(format: "%.2f", Date().timeIntervalSince(t3)))s  total \(String(format: "%.2f", Date().timeIntervalSince(t0)))s")
     for (k, c) in cgs.enumerated() { write(CIImage(cgImage: c), "\(out)/view\(k).jpg") }
     for (k, c) in Exporter.renderCG(al.images).enumerated() { write(CIImage(cgImage: c), "\(out)/raw\(k).jpg") }
@@ -133,7 +132,7 @@ case "depth":
     let t0 = Date()
     guard let m = DepthBuilder.build(data: data) else { print("no model"); exit(1) }
     print("build \(String(format: "%.2f", Date().timeIntervalSince(t0)))s source \(m.source) grid \(m.gw)x\(m.gh) subject \(m.subjectDepth) at \(m.subjectPoint) crop \(m.photoCrop)")
-    let g = Exporter.renderCG(FilmLook.apply([m.color], style: .film))[0]
+    let g = Exporter.renderCG(FilmLook.apply([m.color]))[0]
     write(CIImage(cgImage: g), "\(out)/color.jpg")
     let dimg = CIImage(bitmapData: Data(m.depth.map { UInt8(max(0, min(255, $0 * 255))) }), bytesPerRow: m.gw,
                        size: CGSize(width: m.gw, height: m.gh), format: .L8, colorSpace: nil)
@@ -141,20 +140,22 @@ case "depth":
     write(dimg, "\(out)/depth.jpg")
 
 case "render":
-    // harness render <photo> <outDir> [strength] [film|clean] : the PHOTO 3D scene at five tilts,
+    // harness render <photo> <outDir> [strength] : the PHOTO 3D scene at five tilts,
     // the textures, and how far the subject moved between the extreme tilts (should be ~0)
     let data = try! Data(contentsOf: URL(fileURLWithPath: args[2])); let out = args[3]
     let strength = args.count > 4 ? Double(args[4])! : 0.35
-    let style: LookStyle = args.count > 5 && args[5] == "clean" ? .clean : .film
     try? FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
     var t0 = Date()
     guard let m = DepthBuilder.build(data: data) else { print("no model"); exit(1) }
     print("build \(String(format: "%.2f", Date().timeIntervalSince(t0)))s source \(m.source) matte \(m.matte != nil) subject \(m.subjectDepth)")
     t0 = Date()
-    let tex = DepthBuilder.textures(m, graded: FilmLook.apply([m.color], style: style)[0])
+    let tex = DepthBuilder.textures(m, graded: FilmLook.apply([m.color])[0])
     print("textures \(String(format: "%.2f", Date().timeIntervalSince(t0)))s")
     Exporter.writeJPEG(tex.back, to: URL(fileURLWithPath: "\(out)/back.jpg"))
-    if let f = tex.front { Exporter.writeJPEG(f, to: URL(fileURLWithPath: "\(out)/front.jpg")) }
+    if let f = tex.front {
+        let d = CGImageDestinationCreateWithURL(URL(fileURLWithPath: "\(out)/front.png") as CFURL, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(d, f, nil); CGImageDestinationFinalize(d)
+    }
     let sc = DepthScene(model: m, textures: tex, zScale: Float(0.04 + strength * 0.36), pivot: m.subjectDepth)
     let r = sc.renderer()
     for (k, tx) in [-1.0, -0.5, 0, 0.5, 1].enumerated() {

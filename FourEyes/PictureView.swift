@@ -150,9 +150,6 @@ struct PictureView: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { withAnimation { showTiltHint = false } }
                     }
                 }), label: { $0.rawValue }, accent: Palette.yellow)
-                Spacer()
-                GlassSegment(options: LookStyle.allCases, selection: Binding(get: { job.style }, set: { job.setStyle($0) }),
-                             label: { $0.rawValue })
             }
             HStack(spacing: 14) {
                 Text("Flat").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.dim)

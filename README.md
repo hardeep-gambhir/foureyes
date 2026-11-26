@@ -18,7 +18,7 @@ Every picture is kept in the in-app gallery (bottom-left thumbnail), so you can 
 
 The target is the look of a multi-lens film camera (the RETO and Nishika wigglegrams on hudzah.com). Those are four real photos taken at the same instant, lined up on the subject. The subject's outline is perfectly clean because nothing is invented, and the background moves only 1–4% of the frame width from one end to the other. A single phone photo can't give real side views, so the app copies the parts that make them look right:
 
-1. **The subject is a cut-out, not a fold in a mesh.** The person matte (or Vision's subject mask) is upscaled to full resolution and given a crisp edge with about a pixel of antialiasing. The subject is drawn as a flat layer with that matte, so its outline is the photo's own pixels and never stretches or feathers.
+1. **The subject is a cut-out, not a fold in a mesh.** The camera's person matte gives hair-level edges but can leave out what the person wears or holds (headphones, a hat, a cup), so it is combined with Vision's subject lift mask, counted only near the person. The result is snapped to the photo's real edges with a guided filter at full output resolution, then given a crisp edge with about a pixel of antialiasing. The subject is drawn as a flat layer with that matte, so its outline is the photo's own pixels and never stretches or feathers.
 2. **The background is the picture with the subject painted out,** filled from what borders it (a push-pull pyramid on the area just outside the matte, so no fringe of the subject leaks in). It sits on a smoothed depth surface from the disparity map, with no tears.
 3. **The camera looks through a window.** Tilting slides the camera sideways with an off-axis projection locked to the picture frame at the subject's depth, so the subject stays exactly where it is, pixel for pixel, and the background slides behind it.
 4. **The movement is small.** At the default depth the background moves about 3% of the width end to end, the same range as the reference camera. Only a thin strip behind the subject is ever uncovered.
@@ -36,7 +36,7 @@ Tilt comes from Core Motion gravity, smoothed. The neutral position drifts towar
 
 ## Look
 
-`FilmLook.swift`. Matched to the reference scans by measurement. The middle of the picture sits near 0.45 brightness, the brightest highlights top out around 0.8–0.9 and nothing is blown to white, shadows lean slightly cool, and colour is natural rather than punchy. Exposure is pulled toward that middle in linear light (a night shot stays darker than a sunny one), and a soft shoulder rolls highlights off instead of clipping them. **Film** adds a soft lens, a faint red glow around the brightest highlights (screen-blended so it can't brighten anything to white), a light vignette and grain. **Clean** keeps the phone's colour with the same exposure and roll-off.
+`FilmLook.swift`. Every picture gets one look, with no switch for it: a scanned colour negative from a multi-lens film camera, matched by measurement to six RETO clips. Blacks are lifted to a milky blue-grey instead of pure black, midtones lean a little green, highlights a little warm, and the brightest point sits near 0.9, so nothing blows out. Colour is quiet, at about three quarters of the phone's saturation, and less in the shadows. About half of the light's colour cast is taken out first, the way a lab scan does, so warm rooms don't turn skin orange. On top: a slightly soft lens, a faint red glow around the brightest highlights, a light vignette, and fine grain with a little colour in it. Exposure is pulled toward the middle in linear light first, so a night shot still stays darker than a sunny one.
 
 ## Measured
 
@@ -61,9 +61,9 @@ In the simulator, launch with `-open <path>` (Debug builds) to open a photo or v
 
 ```
 cd harness && swiftc -O -o harness main.swift ../FourEyes/WiggleEngine.swift ../FourEyes/FilmLook.swift ../FourEyes/Exporter.swift ../FourEyes/DepthModel.swift ../FourEyes/DepthScene.swift
-./harness run <video> <outDir> [subjX subjY] [strength] [count] [film|clean]
+./harness run <video> <outDir> [subjX subjY] [strength] [count]
 ./harness depth <photo> <outDir>                  # depth grid, subject depth, graded colour
-./harness render <photo> <outDir> [strength] [film|clean]  # PHOTO 3D at five tilts, textures, sway video
+./harness render <photo> <outDir> [strength]   # PHOTO 3D at five tilts, four views, front.png cut-out, wiggle
 ./harness stability <outDir> pivotX pivotY       # subject drift of every view against the middle one
 ./harness synth <bg.jpg> <fg.jpg> <out.mov>      # fake sweep with known parallax and roll
 ./harness calibrate <image>                      # flow sign and scale check

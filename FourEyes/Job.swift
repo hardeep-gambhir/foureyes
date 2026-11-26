@@ -20,7 +20,6 @@ final class Job: ObservableObject, Identifiable {
     @Published var frames: [UIImage] = []      // SWEEP, graded, parallax order
     @Published private var photoViews: [UIImage] = []  // PHOTO: four lens positions, left to right
     @Published var strength: Double = 0.35     // 0…1, the DEPTH slider
-    @Published var style: LookStyle = .film
     @Published var marker: CGPoint?            // pivot, normalized, briefly shown after a tap
     @Published var note: String?
     @Published var savedToPhotos = false
@@ -93,7 +92,6 @@ final class Job: ObservableObject, Identifiable {
         dir = capture.dir
         meta = m
         strength = m?.strength ?? 0.35
-        style = LookStyle(rawValue: m?.style ?? "") ?? .film
         placeholder = UIImage(contentsOfFile: capture.thumb.path)
         Task {
             if kind == .photo, let data = try? Data(contentsOf: capture.dir.appendingPathComponent("source.dat")) {
@@ -116,7 +114,7 @@ final class Job: ObservableObject, Identifiable {
         pivotPoint = pt
         pivot = pt.map { m.depthAt($0) } ?? m.subjectDepth
         if m.source == .estimated { note = "No depth in this photo, so the 3D is a guess from the subject's outline." }
-        let tex = await grade(m, style)
+        let tex = await grade(m)
         scene = DepthScene(model: m, textures: tex, zScale: zScale, pivot: pivot)
         refreshViews()
         busy = false
@@ -124,14 +122,14 @@ final class Job: ObservableObject, Identifiable {
             let d = Gallery.newDir()
             dir = d
             try? data.write(to: d.appendingPathComponent("source.dat"))
-            meta = CaptureMeta(kind: "photo", created: Date(), strength: strength, style: style.rawValue, pivot: nil, frameCount: nil)
+            meta = CaptureMeta(kind: "photo", created: Date(), strength: strength, style: "film", pivot: nil, frameCount: nil)
         }
         persist(thumb: tex.full)
     }
 
-    private func grade(_ m: DepthModel, _ style: LookStyle) async -> DepthTextures {
+    private func grade(_ m: DepthModel) async -> DepthTextures {
         await Task.detached(priority: .userInitiated) {
-            DepthBuilder.textures(m, graded: FilmLook.apply([m.color], style: style)[0])
+            DepthBuilder.textures(m, graded: FilmLook.apply([m.color])[0])
         }.value
     }
 
@@ -163,7 +161,7 @@ final class Job: ObservableObject, Identifiable {
             await realign(retrack: false)
             if dir == nil {
                 dir = Gallery.newDir()
-                meta = CaptureMeta(kind: "sweep", created: Date(), strength: strength, style: style.rawValue, pivot: nil, frameCount: nil)
+                meta = CaptureMeta(kind: "sweep", created: Date(), strength: strength, style: "film", pivot: nil, frameCount: nil)
             }
             saveFrames()
         } catch {
@@ -176,14 +174,14 @@ final class Job: ObservableObject, Identifiable {
         guard let clip, var an = analysis else { return }
         busy = true
         gen += 1; let g = gen
-        let subj = subjectA, anc = anchor, style = self.style
+        let subj = subjectA, anc = anchor
         let result = await Task.detached(priority: .userInitiated) { () -> (SweepAnalysis, ViewPick, AlignedViews, [CGImage]) in
             if retrack { Analyzer.retrack(&an, clip: clip, subject: subj, anchor: anc) }
             let avail = (an.parallax.max() ?? 0) - (an.parallax.min() ?? 0)
             // take a generous stretch once; the slider then chooses how much of it a tilt covers
             let pk = Picker.pick(an, strength: min(0.10, avail * 0.95), count: 16, anchor: anc, frameSize: clip.aSize)
             let al = Aligner.align(clip, an, pk)
-            let cg = Exporter.renderCG(FilmLook.apply(al.images, style: style, ref: al.ref))
+            let cg = Exporter.renderCG(FilmLook.apply(al.images, ref: al.ref))
             return (an, pk, al, cg)
         }.value
         guard g == gen else { return }
@@ -196,11 +194,10 @@ final class Job: ObservableObject, Identifiable {
     }
 
     private func loadFrames(_ dir: URL, count: Int) async {
-        let style = self.style
         let loaded: [CIImage] = (0..<count).compactMap { CIImage(contentsOf: dir.appendingPathComponent(String(format: "f%02d.jpg", $0))) }
         guard loaded.count >= 2 else { error = "This picture couldn't be opened."; busy = false; return }
         rawFrames = loaded
-        let cg = await Task.detached(priority: .userInitiated) { Exporter.renderCG(FilmLook.apply(loaded, style: style)) }.value
+        let cg = await Task.detached(priority: .userInitiated) { Exporter.renderCG(FilmLook.apply(loaded)) }.value
         frames = cg.map { UIImage(cgImage: $0) }
         busy = false
     }
@@ -227,28 +224,6 @@ final class Job: ObservableObject, Identifiable {
         persist(thumb: nil)
     }
 
-    func setStyle(_ s: LookStyle) {
-        guard s != style else { return }
-        style = s
-        gen += 1; let g = gen
-        Task {
-            if let m = model {
-                let tex = await grade(m, s)
-                guard g == gen else { return }
-                scene?.set(textures: tex)
-                refreshViews()
-                persist(thumb: tex.full)
-            } else if !rawFrames.isEmpty {
-                let raw = rawFrames, ref = aligned?.ref
-                let cg = await Task.detached(priority: .userInitiated) { Exporter.renderCG(FilmLook.apply(raw, style: s, ref: ref)) }.value
-                guard g == gen else { return }
-                frames = cg.map { UIImage(cgImage: $0) }
-                persist(thumb: cg[cg.count / 2])
-                if let dir { let w = wiggleViews.compactMap(\.cgImage); Task.detached(priority: .utility) { Gallery.saveWiggle(w, to: dir) } }
-            }
-        }
-    }
-
     /// Tap on the picture: make that point the one that stays still.
     func repin(_ n: CGPoint) {
         marker = n
@@ -271,7 +246,7 @@ final class Job: ObservableObject, Identifiable {
 
     private func persist(thumb: CGImage?) {
         guard let dir, var m = meta else { return }
-        m.strength = strength; m.style = style.rawValue
+        m.strength = strength; m.style = "film"
         m.pivot = pivotPoint.map { [Double($0.x), Double($0.y)] }
         meta = m
         Gallery.save(m, to: dir)

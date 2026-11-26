@@ -90,20 +90,46 @@ public enum DepthBuilder {
             wiggleContext.render(g, toBitmap: &out, rowBytes: gw * 4, bounds: CGRect(x: 0, y: 0, width: gw, height: gh), format: .Rf, colorSpace: nil)
             return out
         }
+        /// The same, for an image already in output space (the 4:5 crop at output size).
+        func gridOut(_ img: CIImage) -> [Float] {
+            let g = img.transformed(by: CGAffineTransform(scaleX: CGFloat(gw) / outRect.width, y: CGFloat(gh) / outRect.height))
+            var out = [Float](repeating: 0, count: gw * gh)
+            wiggleContext.render(g, toBitmap: &out, rowBytes: gw * 4, bounds: CGRect(x: 0, y: 0, width: gw, height: gh), format: .Rf, colorSpace: nil)
+            return out
+        }
 
-        // The subject: the person matte if the photo has one (hair-level edges), otherwise
-        // Vision's subject mask. Upscaled smoothly, then given a crisp edge with ~1 px of
-        // antialiasing, so there is no soft halo.
-        var matteSrc: CIImage? = CIImage(data: data, options: [.auxiliaryPortraitEffectsMatte: true, .applyOrientationProperty: true])
-        if let m = matteSrc, coverage(grid(m, blur: 0)) < 0.01 { matteSrc = nil }
-        if matteSrc == nil { matteSrc = subjectMask(photo) }
+        // The subject. Two sources, combined: the camera's person matte (hair-level edges, but
+        // it can leave out things the person wears or holds, like headphones or a cup) and
+        // Vision's subject lift mask (which keeps those). The lift mask only counts near the
+        // person, so a chair or table across the room is never cut out with them. The result
+        // is snapped to the photo's own edges (a guided filter at full output resolution),
+        // then given a crisp edge with about a pixel of antialiasing.
+        var person: CIImage? = CIImage(data: data, options: [.auxiliaryPortraitEffectsMatte: true, .applyOrientationProperty: true])
+        if let m = person, coverage(grid(m, blur: 0)) < 0.01 { person = nil }
+        var lift = subjectMask(photo).map { place($0, scale: 1).clampedToExtent().cropped(to: outRect) }
+        if let l = lift, coverage(gridOut(l)) < 0.01 { lift = nil }
+        var matteSrc: CIImage? = nil
+        if let p = person {
+            let pm = place(p, scale: 1).clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 1.5]).cropped(to: outRect)
+            if let l = lift {
+                let near = pm.applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: outRect.width * 0.05])
+                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: outRect.width * 0.01]).cropped(to: outRect)
+                let keep = l.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: near])
+                matteSrc = pm.applyingFilter("CIMaximumCompositing", parameters: [kCIInputBackgroundImageKey: keep]).cropped(to: outRect)
+            } else {
+                matteSrc = pm
+            }
+        } else {
+            matteSrc = lift
+        }
         var matte: CIImage? = nil
         var mg: [Float]? = nil
         if let ms = matteSrc {
-            let g = grid(ms, blur: 0)
+            let g = gridOut(ms)
             if coverage(g) > 0.01 && coverage(g) < 0.9 {
                 mg = g
-                matte = crisp(place(ms, scale: 1).clampedToExtent().cropped(to: outRect))
+                matte = crisp(refine(ms.cropped(to: outRect), guide: color))
             }
         }
 
@@ -151,6 +177,22 @@ public enum DepthBuilder {
 
     static func coverage(_ g: [Float]) -> Float {
         Float(g.filter { $0 > 0.5 }.count) / Float(max(1, g.count))
+    }
+
+    /// Snaps a soft, low-resolution matte to the edges in the picture: a guided filter with
+    /// the picture as the guide, so the outline follows the real edge of hair, an ear or a
+    /// headphone band instead of the blur of an upscaled mask.
+    static func refine(_ m: CIImage, guide: CIImage) -> CIImage {
+        let ext = m.extent
+        let r = max(4, ext.width * 0.005)
+        let g = guide.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.5])
+        guard let f = CIFilter(name: "CIGuidedFilter") else { return m }
+        // (the filter wants finite inputs; given infinite ones it returns nothing)
+        f.setValue(m.cropped(to: ext), forKey: kCIInputImageKey)
+        f.setValue(g.cropped(to: ext), forKey: "inputGuideImage")
+        f.setValue(r, forKey: kCIInputRadiusKey)
+        f.setValue(0.0004, forKey: "inputEpsilon")
+        return (f.outputImage ?? m).cropped(to: ext)
     }
 
     /// Soft matte → crisp edge: a steep curve around 0.5 keeps about a pixel of antialiasing.
@@ -273,7 +315,7 @@ public enum DepthBuilder {
     /// The background with the subject painted out. Only a thin strip of it is ever seen (what
     /// the subject uncovers as you tilt), so a smooth fill from the bordering background is
     /// enough. The subject's area is grown a little first, so no fringe of the subject's own
-    /// colour leaks into the fill.
+    /// colour leaks into the fill (only a little, now that the matte follows the real edge).
     static func fillBehind(_ g: CIImage, matte: CIImage) -> CIImage {
         let ext = g.extent
         let W = Int(ext.width), H = Int(ext.height)
@@ -283,7 +325,7 @@ public enum DepthBuilder {
         let w = Int((CGFloat(W) * hs).rounded()), h = Int((CGFloat(H) * hs).rounded())
         let sm = CGAffineTransform(scaleX: CGFloat(w) / CGFloat(W), y: CGFloat(h) / CGFloat(H))
         let grown = matte.transformed(by: sm).clampedToExtent()
-            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: max(3, CGFloat(w) * 0.006)])
+            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: max(2, CGFloat(w) * 0.004)])
         var mk = [UInt8](repeating: 0, count: w * h)
         wiggleContext.render(grown, toBitmap: &mk, rowBytes: w, bounds: CGRect(x: 0, y: 0, width: w, height: h), format: .L8, colorSpace: nil)
         var px = [Float](repeating: 0, count: w * h * 4)
@@ -298,7 +340,7 @@ public enum DepthBuilder {
                               size: CGSize(width: w, height: h), format: .RGBAf, colorSpace: cs)
             .transformed(by: sm.inverted()).clampedToExtent().cropped(to: ext)
         // the fill replaces the picture only inside the grown subject, with a soft seam
-        let seam = matte.applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: max(3, CGFloat(W) * 0.004)])
+        let seam = matte.applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: max(3, CGFloat(W) * 0.003)])
             .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 2]).cropped(to: ext)
         return fillImg.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: g, kCIInputMaskImageKey: seam])
     }
