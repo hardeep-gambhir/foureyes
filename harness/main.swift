@@ -74,67 +74,71 @@ case "synth":
     print("wrote \(url.path); the subject (fg card) centre starts near x=0.5 y=0.58 (top-left normalized)")
 
 case "run":
+    // harness run <video> <outDir> [subjX subjY] [strength] [count] [style]
     let url = URL(fileURLWithPath: args[2]); let out = args[3]
     try? FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
     let sx = args.count > 5 ? Double(args[4])! : 0.5, sy = args.count > 5 ? Double(args[5])! : 0.5
     let strength = args.count > 6 ? Double(args[6])! : 0.06
-    let start = args.count > 7 ? Double(args[7])! : 0
-    let style = args.count > 8 ? LookStyle(rawValue: args[8].uppercased()) ?? .film : .film
+    let count = args.count > 7 ? Int(args[7])! : 12
+    let style = args.count > 8 ? LookStyle(rawValue: args[8].capitalized) ?? .film : .film
     let t0 = Date()
     let sem = DispatchSemaphore(value: 0)
     var clipOpt: SweepClip?
-    Task { clipOpt = try? await SweepLoader.load(url: url, start: start, maxSeconds: 2.0); sem.signal() }
+    var loadErr: Error?
+    Task { do { clipOpt = try await SweepLoader.load(url: url, maxSeconds: 2.0) } catch { loadErr = error }; sem.signal() }
     sem.wait()
-    guard let clip = clipOpt else { print("load failed"); exit(1) }
-    print("frames \(clip.frames.count) mid \(clip.midSize) a \(clip.aSize)  load \(String(format: "%.2f", Date().timeIntervalSince(t0)))s")
+    guard let clip = clipOpt else { print("load failed \(String(describing: loadErr))"); exit(1) }
+    print("frames \(clip.analysis.count) full \(clip.fullSize) a \(clip.aSize)  load \(String(format: "%.2f", Date().timeIntervalSince(t0)))s")
     let p0 = CGPoint(x: sx * clip.aSize.width, y: sy * clip.aSize.height)
     let t1 = Date()
-    let an = try! Analyzer.analyze(clip, subject: p0)
+    let anc = clip.analysis.count / 2
+    let an = try! Analyzer.analyze(clip, subject: p0, anchor: anc)
     print("analyze \(String(format: "%.2f", Date().timeIntervalSince(t1)))s")
     print("parallax:", an.parallax.map { String(format: "%.3f", $0) }.joined(separator: " "))
-    print("roll(deg):", an.roll.map { String(format: "%.2f", $0 * 180 / .pi) }.joined(separator: " "))
-    let pick = Picker.pick(an, strength: strength, anchor: clip.frames.count / 2, frameSize: clip.aSize)
+    print("motion  :", an.subjectMotion.map { String(format: "%.4f", $0) }.joined(separator: " "))
+    let pick = Picker.pick(an, strength: strength, count: count, anchor: anc, frameSize: clip.aSize)
     print("pick \(pick.indices) achieved \(String(format: "%.3f", pick.achieved)) max \(String(format: "%.3f", pick.maxAvailable))")
     let t2 = Date()
     let al = Aligner.align(clip, an, pick)
-    let graded = FilmLook.apply(al.images, style: style)
-    let cgs = Exporter.renderCG(graded)
-    print("subject in view1 (normalized):", an.subject[pick.indices[1]].x / clip.aSize.width, an.subject[pick.indices[1]].y / clip.aSize.height)
-    print("align+render \(String(format: "%.2f", Date().timeIntervalSince(t2)))s  pivot \(al.pivotInOutput)")
+    print("align \(String(format: "%.2f", Date().timeIntervalSince(t2)))s onFace \(al.onFace) pivot \(al.pivotInOutput) crop \(al.crop.size)")
+    let t3 = Date()
+    let cgs = Exporter.renderCG(FilmLook.apply(al.images, style: style, ref: al.ref))
+    print("grade+render \(String(format: "%.2f", Date().timeIntervalSince(t3)))s  total \(String(format: "%.2f", Date().timeIntervalSince(t0)))s")
     for (k, c) in cgs.enumerated() { write(CIImage(cgImage: c), "\(out)/view\(k).jpg") }
     for (k, c) in Exporter.renderCG(al.images).enumerated() { write(CIImage(cgImage: c), "\(out)/raw\(k).jpg") }
-    try! Exporter.writeMP4(cgs, to: URL(fileURLWithPath: "\(out)/wiggle.mp4"))
-    try! Exporter.writeGIF(cgs, to: URL(fileURLWithPath: "\(out)/wiggle.gif"))
+    print("pivot normalized \(al.pivotInOutput.x / al.size.width) \(al.pivotInOutput.y / al.size.height)")
+    try! Exporter.writeSway(cgs, to: URL(fileURLWithPath: "\(out)/sway.mp4"))
     print("wrote \(out)")
 
 case "stability":
-    // flow from raw1 to the others, around the pivot (passed as normalized x y)
+    // harness stability <outDir> pivotX pivotY : subject drift of every raw view against the middle one
     let out = args[2]; let px = Double(args[3])!, py = Double(args[4])!
-    let r = (0..<4).map { load("\(out)/raw\($0).jpg") }
-    for k in [0, 2, 3] {
-        let f = try! Flow.compute(r[1], r[k])
-        let p = CGPoint(x: px * Double(r[1].width), y: py * Double(r[1].height))
-        let (mx, my) = Analyzer.windowMedian(f, p, CGFloat(r[1].width) * 0.04)
-        print("view\(k) vs view1 at pivot: (\(String(format: "%.2f", mx)), \(String(format: "%.2f", my))) px of \(r[1].width)")
+    var r: [CGImage] = []
+    while FileManager.default.fileExists(atPath: "\(out)/raw\(r.count).jpg") { r.append(load("\(out)/raw\(r.count).jpg")) }
+    let m = r.count / 2
+    var worst: Float = 0
+    for k in r.indices where k != m {
+        let f = try! Flow.compute(r[m], r[k])
+        let p = CGPoint(x: px * Double(r[m].width), y: py * Double(r[m].height))
+        let (mx, my) = Analyzer.windowMedian(f, p, CGFloat(r[m].width) * 0.04)
+        worst = max(worst, hypot(mx, my))
+        print("view\(k) vs view\(m) at pivot: (\(String(format: "%.2f", mx)), \(String(format: "%.2f", my))) px of \(r[m].width)")
     }
+    print("worst \(String(format: "%.2f", worst)) px")
+
 case "depth":
+    // harness depth <photo> <outDir> : depth grid, subject depth, graded colour
     let data = try! Data(contentsOf: URL(fileURLWithPath: args[2])); let out = args[3]
     try? FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
-    let sx = Double(args[4])!, sy = Double(args[5])!, strength = Double(args[6])!
     let t0 = Date()
-    let shot = DepthWiggle.load(data: data)!
-    print("photo \(shot.photo.extent) disparity \(shot.disparity.extent)")
-    let prep = DepthWiggle.prepare(shot)
-    let v = DepthWiggle.views(prep, subject: CGPoint(x: sx, y: sy), strength: strength)
-    let cgs = Exporter.renderCG(FilmLook.apply(v, style: .film))
-    print("depth views \(String(format: "%.2f", Date().timeIntervalSince(t0)))s size \(cgs[0].width)x\(cgs[0].height)")
-    for (k, c) in cgs.enumerated() { write(CIImage(cgImage: c), "\(out)/view\(k).jpg") }
-    var dm = prep.d.map { UInt8($0 * 255) }
-    let dimg = CIImage(bitmapData: Data(dm), bytesPerRow: prep.w, size: CGSize(width: prep.w, height: prep.h), format: .L8, colorSpace: nil)
-    _ = dm.count; dm = []
+    guard let m = DepthBuilder.build(data: data) else { print("no model"); exit(1) }
+    print("build \(String(format: "%.2f", Date().timeIntervalSince(t0)))s source \(m.source) grid \(m.gw)x\(m.gh) subject \(m.subjectDepth) at \(m.subjectPoint) crop \(m.photoCrop)")
+    let g = Exporter.renderCG(FilmLook.apply([m.color], style: .film))[0]
+    write(CIImage(cgImage: g), "\(out)/color.jpg")
+    let dimg = CIImage(bitmapData: Data(m.depth.map { UInt8(max(0, min(255, $0 * 255))) }), bytesPerRow: m.gw,
+                       size: CGSize(width: m.gw, height: m.gh), format: .L8, colorSpace: nil)
+    // bitmap rows are top-first; CIImage is bottom-up, so flip for viewing
     write(dimg, "\(out)/depth.jpg")
-    try! Exporter.writeMP4(cgs, to: URL(fileURLWithPath: "\(out)/wiggle.mp4"))
-    try! Exporter.writeGIF(cgs, to: URL(fileURLWithPath: "\(out)/wiggle.gif"))
 
 default: print("unknown")
 }

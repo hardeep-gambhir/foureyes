@@ -1,36 +1,47 @@
 # Four Eyes
 
-An iPhone camera that makes 3D wigglegrams like the ones on hudzah.com. Those were shot on a Nishika N8000, a film camera with four lenses in a row. Each frame of film holds four views taken a few centimetres apart. Played back 1-2-3-4-3-2, the subject stays still while the background swings one way and the foreground the other.
-
-An iPhone has one useful lens, so Four Eyes gets the four views by moving it.
+An iPhone camera for 3D pictures you hold in your hand. Take a picture, then tilt the phone: the subject stays where it is while the background slides behind it and anything in front slides the other way, like a hologram card. It started from the wigglegrams on hudzah.com, shot on a four-lens Nishika N8000.
 
 ## Modes
 
-**SWEEP** (the default). Tap your subject, press the shutter, and slide the phone sideways about a hand's width over 1.4 seconds. The app records 4K at 60 fps with the shutter capped at 1/250 s, and focus, exposure and white balance locked. The parallax is real, so edges and occlusions look like the film camera's. Best for anything that holds still for a second.
+**PHOTO** (the default). One photo from the dual camera, with its depth map and person matte. The app turns it into a 3D surface and orbits a virtual camera around the subject's depth as you tilt. It works on people who won't hold still, because it's a single instant.
 
-**ONE-SHOT.** One photo from the dual camera with its depth map. The app shifts each pixel by how far its depth is from the subject's, which gives four synthetic views. Use it for people and pets who won't hold still. Edges are softer than a sweep's.
+**SWEEP.** Slide the phone sideways for about a second. The app finds the stillest stretch of the slide, picks 16 frames evenly spaced in parallax, and pins the subject on the same pixel in all of them. Tilting moves through those real views, so edges and occlusions are what the lens actually saw. It's best for things that hold still.
 
-The library button also takes any video (it finds the sideways part) or any Portrait-mode photo (it uses the depth that's saved in it).
+The library button opens any Portrait photo (it uses the saved depth), any plain photo (Vision's subject mask stands in for depth), or any video (treated as a sweep).
 
-## How a sweep becomes four views
+Every picture is kept in the in-app gallery (bottom-left thumbnail), so you can come back and tilt it again. The share button makes a short swaying video for places that can't tilt.
 
-All in `FourEyes/WiggleEngine.swift`, using Vision and Core Image. Nothing leaves the phone.
+## How a PHOTO becomes 3D
 
-1. Decode the clip upright, keeping a 480 px copy for analysis and a 2560 px JPEG per frame for the final render.
-2. Optical flow between consecutive frames (`VNGenerateOpticalFlowRequest`). Vision's vectors come out scaled by about 0.5, so the engine measures the gain on each clip with a known synthetic shift.
-3. Track the subject point forward and backward from an anchor frame. For each step, measure how far the rest of the scene moved relative to the subject (parallax) and how much the phone rolled (the slope of vertical motion across the frame).
-4. Pick four frames evenly spaced in accumulated parallax, sized to the DEPTH slider. Prefer the shortest window, sharp frames, and frames that keep the subject in view.
-5. Pin the subject: shift and derotate each view so the subject sits on the same pixel, then refine with a second flow pass on a 384 px patch around it. Crop to the largest 4:5 frame that all four views cover.
-6. Film look (`FilmLook.swift`): soft plastic-lens blur, red halation, a negative-scan grade as a 3D LUT (lifted blacks, teal shadows, warm highlights), vignette, and grain that differs on every frame.
-7. Export (`Exporter.swift`) with the same timing as the site's loops: 1080×1350, 20 fps, each view held 100 ms, 6 seconds. GIF is in the ••• menu.
+`DepthModel.swift` and `Parallax3D.swift`.
 
-On the result screen, tap the photo to pin a different point, drag DEPTH for more or less swing, and switch between FILM and CLEAN.
+1. Crop to 4:5. Resample the disparity onto a 240×300 grid and normalize it. Where the photo has a person matte, snap the person's depth edges to it.
+2. Grow near regions by one cell and soften, so the stretch at an edge falls on background pixels rather than on a face's outline.
+3. Build two layers. The back layer flattens near things into whatever surrounds them, and its colour is filled in by extending the nearest background pixels sideways (reveals happen sideways). The front layer fades to transparent where it would stretch across a depth step.
+4. SceneKit draws both as displaced meshes, with the subject's depth at z = 0. Tilt moves the camera on a small arc that keeps looking at that point. That's why the subject stays still.
 
-## Measured on the Mac harness
+Tilt comes from Core Motion gravity, smoothed. The neutral position drifts toward however you're holding the phone over a few seconds. Dragging on the picture works too, and is the only input in the simulator.
 
-- Synthetic sweep with ±1° hand roll, shake and yaw: subject held within 0.5 px across the four views; roll recovered with the right sign and size.
-- Real Nishika frames from hudzah.com, knocked out of line by up to 40 px and 2°: re-pinned to within 0.6 px, roll recovered to 0.05°.
-- Analysis of a 60-frame clip: 1.9 s on an M-series Mac.
+## How a SWEEP becomes 3D
+
+`WiggleEngine.swift`.
+
+1. Decode upright and in SDR. iPhone video is often HLG HDR. Read as SDR without tone mapping, it comes out flat and grey. The app now records 8-bit SDR, and an `AVVideoComposition` tone-maps any HDR clip that's imported.
+2. Run optical flow between consecutive 480 px frames, in parallel. Track the subject; measure parallax, hand roll, and how much the subject itself moved.
+3. Pick the stretch of the sweep that reaches the target parallax with the least subject movement.
+4. Decode only those frames at full resolution, in one sequential pass. On a face, pin the point between the eyes (Vision landmarks). Refine the pin with a second flow pass on a patch around it, derotate, and crop to the largest 4:5 that every view covers.
+
+## Look
+
+`FilmLook.swift`. Both looks start by setting black and white points from the picture itself, because phone frames come out flat. **Film** adds a warm negative-scan grade, a creamy highlight roll-off, red halation, a soft lens, a vignette and grain. **Clean** adds a little vibrance and contrast, plus light sharpening.
+
+## Measured
+
+On the Mac harness, with a real 4K60 sweep from the iPhone 15 (a person turning their head mid-sweep):
+
+- Load 0.3 s (was 1.1 s), analysis 1.4 s, align 16 views 1.1 s.
+- Subject held within 4 px at 1080 wide across all views (was 13 px across 4 views).
 
 ## Build
 
@@ -42,16 +53,16 @@ xcrun devicectl device install app --device 00008120-000C28AC3C85A01E build/dd/B
 
 Signed with the free team (WY97L9L9J4), so the install expires after 7 days. Rebuild to refresh.
 
-The simulator can test ONE-SHOT and the result screen, but not SWEEP: Vision's optical flow doesn't run there.
+In the simulator, launch with `-open <path>` (Debug builds) to open a photo or video directly. PHOTO and the viewer work there. SWEEP doesn't, because Vision's optical flow doesn't run in the simulator.
 
 ## Harness
 
 ```
-cd harness && swiftc -O -o harness main.swift ../FourEyes/WiggleEngine.swift ../FourEyes/FilmLook.swift ../FourEyes/Exporter.swift ../FourEyes/DepthWiggle.swift
-./harness run <video> <outDir> [subjX subjY] [strength] [start] [film|clean]
-./harness depth <portrait.heic> <outDir> subjX subjY strength
+cd harness && swiftc -O -o harness main.swift ../FourEyes/WiggleEngine.swift ../FourEyes/FilmLook.swift ../FourEyes/Exporter.swift ../FourEyes/DepthModel.swift
+./harness run <video> <outDir> [subjX subjY] [strength] [count] [film|clean]
+./harness depth <photo> <outDir>                  # depth grid, subject depth, graded colour
+./harness stability <outDir> pivotX pivotY       # subject drift of every view against the middle one
 ./harness synth <bg.jpg> <fg.jpg> <out.mov>      # fake sweep with known parallax and roll
-./harness stability <outDir> pivotX pivotY       # subject drift between the views
 ./harness calibrate <image>                      # flow sign and scale check
 ```
 

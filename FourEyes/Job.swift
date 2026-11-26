@@ -1,68 +1,131 @@
 import SwiftUI
 import Photos
 import CoreImage
+import CoreImage.CIFilterBuiltins
 
-/// One wigglegram being made: holds the analysed sweep (or depth photo) so the strength slider,
-/// re-pinning and look changes re-render without re-measuring anything.
+/// One picture: being made from a capture, or reopened from the gallery. Keeps what was measured
+/// so the depth slider, the look and re-pinning don't re-measure anything.
 @MainActor
-final class Job: ObservableObject {
-    enum Source {
-        case sweep(SweepClip, SweepAnalysis)
-        case depth(DepthWiggle.Prepared)
-    }
+final class Job: ObservableObject, Identifiable {
+    enum Kind { case photo, sweep }
+    let id = UUID()
+    let kind: Kind
 
-    @Published var views: [UIImage] = []
     @Published var busy = true
-    @Published var stage = "Reading frames"
+    @Published var stage = "Reading"
     @Published var progress: Double = 0
     @Published var error: String?
-    @Published var hint: String?
-    @Published var strength: Double
+    @Published var placeholder: UIImage?
+    @Published var scene: DepthScene?          // PHOTO
+    @Published var frames: [UIImage] = []      // SWEEP, graded, parallax order
+    @Published var strength: Double = 0.5      // 0…1, the DEPTH slider
     @Published var style: LookStyle = .film
-    @Published var pivot: CGPoint?          // normalized in output frame, for the marker
-    @Published var saved = false
+    @Published var marker: CGPoint?            // pivot, normalized, briefly shown after a tap
+    @Published var note: String?
+    @Published var savedToPhotos = false
 
-    private(set) var source: Source?
-    private var pick: ViewPick?
+    private(set) var dir: URL?
+    private var meta: CaptureMeta?
+    private var gen = 0
+
+    // PHOTO
+    private var model: DepthModel?
+    private var pivot: Float = 0.5
+    private var pivotPoint: CGPoint?
+
+    // SWEEP
+    private var clip: SweepClip?
+    private var analysis: SweepAnalysis?
     private var aligned: AlignedViews?
-    private var subjectA: CGPoint = .zero   // sweep: analysis px in frame `anchor`
-    private var anchor: Int = 0
-    private var subjectOut = CGPoint(x: 0.5, y: 0.5)  // depth: normalized output
-    private var generation = 0
-    private var rendered: [CGImage] = []
-    let isSweep: Bool
-    private let seed = UInt64.random(in: 1...UInt64.max / 2)
+    private var pick: ViewPick?
+    private var rawFrames: [CIImage] = []
+    private var subjectA = CGPoint.zero
+    private var anchor = 0
 
-    static let sweepRange = 0.015...0.14
-    static let depthRange = 0.01...0.16
+    var zScale: Float { Float(0.12 + strength * 0.9) }
+    var frameRange: Double { 0.3 + 0.7 * strength }
+    var ready: Bool { scene != nil || frames.count >= 2 }
+    var canRepin: Bool { kind == .photo || clip != nil }
 
-    init(sweep url: URL, subject: CGPoint, anchorAtStart: Bool) {
-        isSweep = true
-        strength = 0.06
-        Task { await loadSweep(url, subject, anchorAtStart) }
+    // MARK: new pictures
+
+    init(photo data: Data, subject: CGPoint?) {
+        kind = .photo
+        placeholder = UIImage(data: data).flatMap { $0.preparingThumbnail(of: CGSize(width: 900, height: 1200)) }
+        Task { await buildPhoto(data, subject: subject, isNew: true) }
     }
 
-    init(photo data: Data, subject: CGPoint) {
-        isSweep = false
-        strength = 0.07
-        Task { await loadDepth(data, subject) }
+    init(sweep url: URL, subject: CGPoint, fromCamera: Bool) {
+        kind = .sweep
+        Task { await buildSweep(url, subject: subject, fromCamera: fromCamera) }
     }
 
-    private func loadSweep(_ url: URL, _ subject: CGPoint, _ anchorAtStart: Bool) async {
+    /// Reopen a picture from the gallery.
+    init(capture: Capture) {
+        let m = Gallery.meta(capture.dir)
+        kind = m?.kind == "sweep" ? .sweep : .photo
+        dir = capture.dir
+        meta = m
+        strength = m?.strength ?? 0.5
+        style = LookStyle(rawValue: m?.style ?? "") ?? .film
+        placeholder = UIImage(contentsOfFile: capture.thumb.path)
+        Task {
+            if kind == .photo, let data = try? Data(contentsOf: capture.dir.appendingPathComponent("source.dat")) {
+                let p = m?.pivot.map { CGPoint(x: $0[0], y: $0[1]) }
+                await buildPhoto(data, subject: nil, pivotInPicture: p, isNew: false)
+            } else if kind == .sweep {
+                await loadFrames(capture.dir, count: m?.frameCount ?? 0)
+            } else { error = "This picture couldn't be opened."; busy = false }
+        }
+    }
+
+    // MARK: PHOTO
+
+    private func buildPhoto(_ data: Data, subject: CGPoint?, pivotInPicture: CGPoint? = nil, isNew: Bool) async {
+        stage = "Reading depth"
+        let built: DepthModel? = await Task.detached(priority: .userInitiated) { DepthBuilder.build(data: data) }.value
+        guard let m = built else { error = "Couldn't read that photo."; busy = false; return }
+        model = m
+        let pt = pivotInPicture ?? subject.map { m.pointFromPhoto($0) }
+        pivotPoint = pt
+        pivot = pt.map { m.depthAt($0) } ?? m.subjectDepth
+        if m.source == .estimated { note = "No depth in this photo, so the 3D is a guess from the subject's outline." }
+        let tex = await grade(m, style)
+        scene = DepthScene(model: m, textures: tex, zScale: zScale, pivot: pivot)
+        busy = false
+        if isNew {
+            let d = Gallery.newDir()
+            dir = d
+            try? data.write(to: d.appendingPathComponent("source.dat"))
+            meta = CaptureMeta(kind: "photo", created: Date(), strength: strength, style: style.rawValue, pivot: nil, frameCount: nil)
+        }
+        persist(thumb: tex.full)
+    }
+
+    private func grade(_ m: DepthModel, _ style: LookStyle) async -> DepthTextures {
+        await Task.detached(priority: .userInitiated) {
+            DepthBuilder.textures(m, graded: FilmLook.apply([m.color], style: style)[0])
+        }.value
+    }
+
+    // MARK: SWEEP
+
+    private func buildSweep(_ url: URL, subject: CGPoint, fromCamera: Bool) async {
         do {
             stage = "Reading frames"
-            let clip = try await SweepLoader.load(url: url, maxSeconds: anchorAtStart ? 2.0 : 4.0)
-            stage = "Measuring parallax"
+            let clip = try await SweepLoader.load(url: url, maxSeconds: fromCamera ? 2.0 : 4.0)
+            self.clip = clip
             let n = clip.analysis.count
-            let anc = anchorAtStart ? 0 : n / 2
-            let p0 = CGPoint(x: subject.x * clip.aSize.width, y: subject.y * clip.aSize.height)
+            placeholder = UIImage(cgImage: clip.analysis[n / 2])
+            stage = "Measuring parallax"
+            // a tap in the viewfinder happens before the slide starts, so it marks the first frame
+            anchor = fromCamera ? 0 : n / 2
+            subjectA = CGPoint(x: subject.x * clip.aSize.width, y: subject.y * clip.aSize.height)
+            let p0 = subjectA, anc = anchor
             let an = try await Task.detached(priority: .userInitiated) {
-                try Analyzer.analyze(clip, subject: p0, anchor: anc) { p in
-                    Task { @MainActor in self.progress = p }
-                }
+                try Analyzer.analyze(clip, subject: p0, anchor: anc) { p in Task { @MainActor in self.progress = p } }
             }.value
-            source = .sweep(clip, an)
-            subjectA = p0; anchor = anc
+            analysis = an
             let avail = (an.parallax.max() ?? 0) - (an.parallax.min() ?? 0)
             if avail < 0.008 {
                 error = "Not enough sideways movement. Slide the phone across, don't turn it."
@@ -70,121 +133,141 @@ final class Job: ObservableObject {
                 return
             }
             stage = "Lining up"
-            await render(repick: true)
+            await realign(retrack: false)
+            if dir == nil {
+                dir = Gallery.newDir()
+                meta = CaptureMeta(kind: "sweep", created: Date(), strength: strength, style: style.rawValue, pivot: nil, frameCount: nil)
+            }
+            saveFrames()
         } catch {
             self.error = error.localizedDescription
             busy = false
         }
     }
 
-    private func loadDepth(_ data: Data, _ subject: CGPoint) async {
-        stage = "Reading depth"
-        let prep: DepthWiggle.Prepared? = await Task.detached(priority: .userInitiated) {
-            DepthWiggle.load(data: data).map { DepthWiggle.prepare($0) }
-        }.value
-        guard let prep else {
-            error = "This photo has no depth data. Use a Portrait photo, or shoot a sweep."
-            busy = false
-            return
-        }
-        source = .depth(prep)
-        subjectOut = DepthWiggle.outputPoint(prep, fromPhotoNormalized: subject)
-        stage = "Building views"
-        await render(repick: false)
-    }
-
-    func setStrength(_ s: Double) { strength = s; Task { await render(repick: true) } }
-    func setStyle(_ s: LookStyle) { style = s; Task { await render(repick: false, regradeOnly: true) } }
-
-    /// Tap on the result: make that point the still centre.
-    func repin(_ n: CGPoint) {
-        guard let source else { return }
-        switch source {
-        case .sweep(let clip, _):
-            guard let al = aligned, let pick else { return }
-            let mid = al.midPoint(forOutput: CGPoint(x: n.x * al.size.width, y: n.y * al.size.height), midHeight: clip.midSize.height)
-            subjectA = CGPoint(x: mid.x / clip.midScale, y: mid.y / clip.midScale)
-            anchor = pick.indices[1]
-        case .depth:
-            subjectOut = n
-        }
-        pivot = n
-        Task { await render(repick: true, retrack: true) }
-    }
-
-    private var lastAligned: [CIImage] = []
-
-    private func render(repick: Bool, retrack: Bool = false, regradeOnly: Bool = false) async {
-        guard let source else { return }
-        generation += 1
-        let gen = generation
+    private func realign(retrack: Bool) async {
+        guard let clip, var an = analysis else { return }
         busy = true
-        let strength = self.strength, style = self.style, seed = self.seed
-        switch source {
-        case .sweep(let clip, var an):
-            let subj = subjectA, anc = anchor
-            let prevAligned = self.lastAligned
-            let result = await Task.detached(priority: .userInitiated) { () -> (SweepAnalysis, ViewPick, AlignedViews?, [CIImage], [CGImage]) in
-                if regradeOnly, !prevAligned.isEmpty {
-                    let cg = Exporter.renderCG(FilmLook.apply(prevAligned, style: style, seed: seed))
-                    return (an, ViewPick(indices: [], achieved: 0, maxAvailable: 0), nil, prevAligned, cg)
-                }
-                if retrack { Analyzer.retrack(&an, clip: clip, subject: subj, anchor: anc) }
-                let pk = Picker.pick(an, strength: strength, anchor: anc, frameSize: clip.aSize)
-                let al = Aligner.align(clip, an, pk)
-                let cg = Exporter.renderCG(FilmLook.apply(al.images, style: style, seed: seed))
-                return (an, pk, al, al.images, cg)
-            }.value
-            guard gen == generation else { return }
-            if !regradeOnly {
-                self.source = .sweep(clip, result.0)
-                pick = result.1; aligned = result.2
-                if let al = result.2 { pivot = CGPoint(x: al.pivotInOutput.x / al.size.width, y: al.pivotInOutput.y / al.size.height) }
-                hint = result.1.maxAvailable < strength * 0.9 ? "That's all the depth in this sweep. Slide further next time for more." : nil
+        gen += 1; let g = gen
+        let subj = subjectA, anc = anchor, style = self.style
+        let result = await Task.detached(priority: .userInitiated) { () -> (SweepAnalysis, ViewPick, AlignedViews, [CGImage]) in
+            if retrack { Analyzer.retrack(&an, clip: clip, subject: subj, anchor: anc) }
+            let avail = (an.parallax.max() ?? 0) - (an.parallax.min() ?? 0)
+            // take a generous stretch once; the slider then chooses how much of it a tilt covers
+            let pk = Picker.pick(an, strength: min(0.10, avail * 0.95), count: 16, anchor: anc, frameSize: clip.aSize)
+            let al = Aligner.align(clip, an, pk)
+            let cg = Exporter.renderCG(FilmLook.apply(al.images, style: style, ref: al.ref))
+            return (an, pk, al, cg)
+        }.value
+        guard g == gen else { return }
+        analysis = result.0; pick = result.1; aligned = result.2
+        rawFrames = result.2.images
+        frames = result.3.map { UIImage(cgImage: $0) }
+        pivotPoint = CGPoint(x: result.2.pivotInOutput.x / result.2.size.width, y: result.2.pivotInOutput.y / result.2.size.height)
+        note = result.1.maxAvailable < 0.03 ? "Small swing in this one. Slide further next time for more depth." : nil
+        busy = false
+    }
+
+    private func loadFrames(_ dir: URL, count: Int) async {
+        let style = self.style
+        let loaded: [CIImage] = (0..<count).compactMap { CIImage(contentsOf: dir.appendingPathComponent(String(format: "f%02d.jpg", $0))) }
+        guard loaded.count >= 2 else { error = "This picture couldn't be opened."; busy = false; return }
+        rawFrames = loaded
+        let cg = await Task.detached(priority: .userInitiated) { Exporter.renderCG(FilmLook.apply(loaded, style: style)) }.value
+        frames = cg.map { UIImage(cgImage: $0) }
+        busy = false
+    }
+
+    private func saveFrames() {
+        guard let dir else { return }
+        let raw = rawFrames
+        Task.detached(priority: .utility) {
+            let cgs = Exporter.renderCG(raw)
+            for (k, c) in cgs.enumerated() { Exporter.writeJPEG(c, to: dir.appendingPathComponent(String(format: "f%02d.jpg", k)), quality: 0.93) }
+        }
+        meta?.frameCount = raw.count
+        persist(thumb: frames.isEmpty ? nil : frames[frames.count / 2].cgImage)
+    }
+
+    // MARK: edits
+
+    func setStrength(_ s: Double) {
+        strength = s
+        scene?.set(zScale: zScale, pivot: pivot)
+        persist(thumb: nil)
+    }
+
+    func setStyle(_ s: LookStyle) {
+        guard s != style else { return }
+        style = s
+        gen += 1; let g = gen
+        Task {
+            if let m = model {
+                let tex = await grade(m, s)
+                guard g == gen else { return }
+                scene?.set(textures: tex)
+                persist(thumb: tex.full)
+            } else if !rawFrames.isEmpty {
+                let raw = rawFrames, ref = aligned?.ref
+                let cg = await Task.detached(priority: .userInitiated) { Exporter.renderCG(FilmLook.apply(raw, style: s, ref: ref)) }.value
+                guard g == gen else { return }
+                frames = cg.map { UIImage(cgImage: $0) }
+                persist(thumb: cg[cg.count / 2])
             }
-            self.lastAligned = result.3
-            publish(result.4)
-        case .depth(let prep):
-            let subj = subjectOut
-            let cg = await Task.detached(priority: .userInitiated) {
-                Exporter.renderCG(FilmLook.apply(DepthWiggle.views(prep, subject: subj, strength: strength), style: style, seed: seed))
-            }.value
-            guard gen == generation else { return }
-            pivot = subj
-            publish(cg)
         }
     }
 
-    private func publish(_ cg: [CGImage]) {
-        rendered = cg
-        views = cg.map { UIImage(cgImage: $0) }
-        busy = false
-        saved = false
+    /// Tap on the picture: make that point the one that stays still.
+    func repin(_ n: CGPoint) {
+        marker = n
+        switch kind {
+        case .photo:
+            guard let m = model else { return }
+            pivotPoint = n
+            pivot = m.depthAt(n)
+            scene?.set(zScale: zScale, pivot: pivot)
+            persist(thumb: nil)
+        case .sweep:
+            guard let clip, let al = aligned, let pick else { return }
+            let src = al.sourcePoint(forOutput: CGPoint(x: n.x * al.size.width, y: n.y * al.size.height), frameHeight: clip.fullSize.height)
+            subjectA = CGPoint(x: src.x / clip.fullScale, y: src.y / clip.fullScale)
+            anchor = pick.indices[al.ref]
+            Task { await realign(retrack: true); saveFrames() }
+        }
     }
 
-    func exportMP4() async -> URL? {
-        guard rendered.count == 4 else { return nil }
-        let frames = rendered
+    private func persist(thumb: CGImage?) {
+        guard let dir, var m = meta else { return }
+        m.strength = strength; m.style = style.rawValue
+        m.pivot = pivotPoint.map { [Double($0.x), Double($0.y)] }
+        meta = m
+        Gallery.save(m, to: dir)
+        if let thumb { Gallery.saveThumb(thumb, to: dir) }
+    }
+
+    // MARK: sharing
+
+    /// The picture as a short swaying video, for places that can't tilt it.
+    func swayVideo() async -> URL? {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("FourEyes-\(Int(Date().timeIntervalSince1970)).mp4")
-        return await Task.detached { (try? Exporter.writeMP4(frames, to: url)) != nil ? url : nil }.value
+        if let scene {
+            return await Task.detached { (try? scene.writeSway(to: url)) != nil ? url : nil }.value
+        }
+        guard frames.count >= 2 else { return nil }
+        // only the stretch the slider covers
+        let n = frames.count, r = frameRange
+        let lo = Int((Double(n - 1) * (0.5 - r / 2)).rounded()), hi = Int((Double(n - 1) * (0.5 + r / 2)).rounded())
+        let cgs = frames[max(0, lo)...min(n - 1, max(lo + 1, hi))].compactMap(\.cgImage)
+        return await Task.detached { (try? Exporter.writeSway(Array(cgs), to: url)) != nil ? url : nil }.value
     }
 
-    func exportGIF() async -> URL? {
-        guard rendered.count == 4 else { return nil }
-        let frames = rendered
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("FourEyes-\(Int(Date().timeIntervalSince1970)).gif")
-        return await Task.detached { (try? Exporter.writeGIF(frames, to: url)) != nil ? url : nil }.value
-    }
-
-    func save() async {
-        guard let url = await exportMP4() else { return }
+    func saveVideoToPhotos() async {
+        guard let url = await swayVideo() else { error = "Couldn't make the video."; return }
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-        guard status == .authorized || status == .limited else { error = "Allow Photos access in Settings to save."; return }
+        guard status == .authorized || status == .limited else { note = "Allow Photos access in Settings to save."; return }
         do {
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetCreationRequest.creationRequestForAssetFromVideo(atFileURL: url)
-            }
-            saved = true
-        } catch { self.error = "Couldn't save: \(error.localizedDescription)" }
+            try await PHPhotoLibrary.shared().performChanges { PHAssetCreationRequest.creationRequestForAssetFromVideo(atFileURL: url) }
+            savedToPhotos = true
+        } catch { note = "Couldn't save: \(error.localizedDescription)" }
     }
 }

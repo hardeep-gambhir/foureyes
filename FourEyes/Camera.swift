@@ -3,12 +3,12 @@ import AudioToolbox
 import SwiftUI
 
 enum CaptureMode: String, CaseIterable, Identifiable {
-    case sweep = "SWEEP", oneShot = "ONE-SHOT"
+    case sweep = "SWEEP", photo = "PHOTO"
     var id: String { rawValue }
 }
 
-/// SWEEP records ~1.4 s of 4K60 with a fast shutter while you slide the phone sideways.
-/// ONE-SHOT takes a single photo from the dual camera with its depth map embedded.
+/// PHOTO takes one picture from the dual camera with its depth map and person matte embedded.
+/// SWEEP records ~1.2 s of 4K60 SDR with a fast shutter while you slide the phone sideways.
 final class CameraModel: NSObject, ObservableObject, AVCaptureFileOutputRecordingDelegate, AVCapturePhotoCaptureDelegate {
     let session = AVCaptureSession()
     private let movie = AVCaptureMovieFileOutput()
@@ -19,7 +19,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureFileOutputRecordin
     weak var previewLayer: AVCaptureVideoPreviewLayer?
 
     @Published var status: Status = .starting
-    @Published var mode: CaptureMode = .sweep
+    @Published var mode: CaptureMode = .photo
     @Published var light = false
     @Published var recording = false
     @Published var progress: Double = 0
@@ -27,13 +27,15 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureFileOutputRecordin
     /// subject in upright full-frame normalized coords (top-left origin)
     @Published var subject = CGPoint(x: 0.5, y: 0.5)
     @Published var subjectInView: CGPoint? = nil
+    @Published var zoom: CGFloat = 1          // as shown: 1× or 2×
+    @Published var subjectTapped = false
 
     enum Status { case starting, ready, denied, unavailable }
 
     var onSweep: ((URL, CGPoint) -> Void)?
     var onPhoto: ((Data, CGPoint) -> Void)?
 
-    static let sweepSeconds = 1.4
+    static let sweepSeconds = 1.2
 
     func start() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -58,6 +60,8 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureFileOutputRecordin
 
     private func configure(_ m: CaptureMode) {
         session.beginConfiguration()
+        // we choose the colour space ourselves: SDR for sweeps, so frames decode the same everywhere
+        session.automaticallyConfiguresCaptureDeviceForWideColor = false
         session.inputs.forEach { session.removeInput($0) }
         session.outputs.forEach { session.removeOutput($0) }
         let dev: AVCaptureDevice?
@@ -65,7 +69,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureFileOutputRecordin
         case .sweep:
             session.sessionPreset = .inputPriority
             dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-        case .oneShot:
+        case .photo:
             session.sessionPreset = .photo
             dev = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
                 ?? AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back)
@@ -81,12 +85,13 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureFileOutputRecordin
             guard session.canAddOutput(movie) else { session.commitConfiguration(); publish(.unavailable); return }
             session.addOutput(movie)
             movie.movieFragmentInterval = .invalid
-        case .oneShot:
+        case .photo:
             guard session.canAddOutput(photo) else { session.commitConfiguration(); publish(.unavailable); return }
             session.addOutput(photo)
             photo.maxPhotoQualityPrioritization = .quality
             let ok = photo.isDepthDataDeliverySupported
             photo.isDepthDataDeliveryEnabled = ok
+            photo.isPortraitEffectsMatteDeliveryEnabled = ok && photo.isPortraitEffectsMatteDeliverySupported
             DispatchQueue.main.async { self.depthAvailable = ok }
         }
         session.commitConfiguration()
@@ -97,27 +102,35 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureFileOutputRecordin
             c.preferredVideoStabilizationMode = .off
         }
         configuredMode = m
+        applyZoom(zoomShown)
         if !session.isRunning { session.startRunning() }
         publish(.ready)
     }
 
-    /// 4K at 60 fps if the phone has it (iPhone 15 does), else the best 60 fps format.
-    /// Shutter capped at 1/250 s so a moving phone still gives sharp frames.
+    /// 4K at 60 fps, 8-bit SDR (not the 10-bit HLG format, which reads back grey without tone
+    /// mapping). Shutter capped at 1/400 s so a moving phone still gives sharp frames.
     private func configureSweepFormat() {
         guard let dev = device else { return }
         func dims(_ f: AVCaptureDevice.Format) -> CMVideoDimensions { CMVideoFormatDescriptionGetDimensions(f.formatDescription) }
         func has60(_ f: AVCaptureDevice.Format) -> Bool { f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 60 } }
+        func eightBit(_ f: AVCaptureDevice.Format) -> Bool {
+            let t = CMFormatDescriptionGetMediaSubType(f.formatDescription)
+            return t == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || t == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
         let sixty = dev.formats.filter(has60)
-        let pick = sixty.filter { dims($0).width == 3840 && !$0.isVideoHDRSupported }.first
+        let pick = sixty.filter { dims($0).width == 3840 && eightBit($0) && $0.supportedColorSpaces.contains(.sRGB) }.last
+            ?? sixty.filter { dims($0).width == 3840 && eightBit($0) }.last
             ?? sixty.filter { dims($0).width == 3840 }.first
             ?? sixty.max { dims($0).width < dims($1).width }
             ?? dev.activeFormat
         guard (try? dev.lockForConfiguration()) != nil else { return }
         dev.activeFormat = pick
+        if pick.supportedColorSpaces.contains(.sRGB) { dev.activeColorSpace = .sRGB }
+        if pick.isVideoHDRSupported { dev.automaticallyAdjustsVideoHDREnabled = false; dev.isVideoHDREnabled = false }
         let rate: Int32 = has60(pick) ? 60 : 30
         dev.activeVideoMinFrameDuration = CMTime(value: 1, timescale: rate)
         dev.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: rate)
-        let cap = CMTime(value: 1, timescale: 250)
+        let cap = CMTime(value: 1, timescale: 400)
         if CMTimeCompare(cap, pick.minExposureDuration) >= 0 { dev.activeMaxExposureDuration = cap }
         if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
         if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
@@ -131,6 +144,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureFileOutputRecordin
         let n = CGPoint(x: (layerPoint.x - full.minX) / full.width, y: (layerPoint.y - full.minY) / full.height)
         subject = CGPoint(x: min(1, max(0, n.x)), y: min(1, max(0, n.y)))
         subjectInView = layerPoint
+        subjectTapped = true
         let dp = layer.captureDevicePointConverted(fromLayerPoint: layerPoint)
         queue.async {
             guard let d = self.device, (try? d.lockForConfiguration()) != nil else { return }
@@ -144,7 +158,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureFileOutputRecordin
         guard status == .ready, !recording else { return }
         switch mode {
         case .sweep: sweep()
-        case .oneShot: shoot()
+        case .photo: shoot()
         }
     }
 
@@ -196,6 +210,22 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureFileOutputRecordin
         }
     }
 
+    private var zoomShown: CGFloat = 1
+
+    /// 1× / 2× as on the Camera app. On the dual-wide virtual camera, factor 1 is the ultra wide,
+    /// so 1× is its switch-over factor.
+    func setZoom(_ z: CGFloat) {
+        zoom = z; zoomShown = z
+        queue.async { self.applyZoom(z) }
+    }
+
+    private func applyZoom(_ z: CGFloat) {
+        guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
+        let base = d.isVirtualDevice ? CGFloat(truncating: d.virtualDeviceSwitchOverVideoZoomFactors.first ?? 1) : 1
+        d.videoZoomFactor = min(d.activeFormat.videoMaxZoomFactor, max(d.minAvailableVideoZoomFactor, base * z))
+        d.unlockForConfiguration()
+    }
+
     private func shoot() {
         recording = true
         let subj = subject
@@ -206,6 +236,10 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureFileOutputRecordin
                 s.isDepthDataDeliveryEnabled = true
                 s.embedsDepthDataInPhoto = true
                 s.isDepthDataFiltered = true
+                if self.photo.isPortraitEffectsMatteDeliveryEnabled {
+                    s.isPortraitEffectsMatteDeliveryEnabled = true
+                    s.embedsPortraitEffectsMatteInPhoto = true
+                }
             }
             if flash, self.photo.supportedFlashModes.contains(.on) { s.flashMode = .on }
             s.photoQualityPrioritization = .balanced
