@@ -315,37 +315,145 @@ public enum DepthBuilder {
                              full: wiggleContext.createCGImage(g, from: ext, format: .RGBA8, colorSpace: cs)!)
     }
 
-    /// The background with the subject painted out. Only a thin strip of it is ever seen (what
-    /// the subject uncovers as you tilt), so a smooth fill from the bordering background is
-    /// enough. The subject's area is grown a little first, so no fringe of the subject's own
-    /// colour leaks into the fill (only a little, now that the matte follows the real edge).
+    /// The background with the subject painted out. Only a thin strip of it is ever seen: what
+    /// the subject uncovers as it shifts. That strip has to read as more of the same world, so
+    /// near the subject's outline the background is continued with its own texture: a thin
+    /// slice from just beyond the nearest edge, reflected back and forth along each row, so a
+    /// wall stays that wall and leaves stay leaves without a blur. Deeper inside,
+    /// where nothing is ever seen, a smooth fill takes over. The subject's area is grown a few
+    /// pixels first, so no fringe of hair or skin is left behind in the background.
     static func fillBehind(_ g: CIImage, matte: CIImage) -> CIImage {
         let ext = g.extent
         let W = Int(ext.width), H = Int(ext.height)
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-        // work at half size: the fill is smooth anyway
+
+        // the hole: the subject plus a margin for its fringe
+        let grownImg = matte.clampedToExtent()
+            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: max(6, CGFloat(W) * 0.009)])
+            .cropped(to: ext)
+        var hole = [UInt8](repeating: 0, count: W * H)
+        wiggleContext.render(grownImg, toBitmap: &hole, rowBytes: W, bounds: ext, format: .L8, colorSpace: nil)
+
+        // smooth fill for the deep inside, at half size
         let hs: CGFloat = 0.5
         let w = Int((CGFloat(W) * hs).rounded()), h = Int((CGFloat(H) * hs).rounded())
         let sm = CGAffineTransform(scaleX: CGFloat(w) / CGFloat(W), y: CGFloat(h) / CGFloat(H))
-        let grown = matte.transformed(by: sm).clampedToExtent()
-            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: max(2, CGFloat(w) * 0.004)])
         var mk = [UInt8](repeating: 0, count: w * h)
-        wiggleContext.render(grown, toBitmap: &mk, rowBytes: w, bounds: CGRect(x: 0, y: 0, width: w, height: h), format: .L8, colorSpace: nil)
+        wiggleContext.render(grownImg.transformed(by: sm), toBitmap: &mk, rowBytes: w, bounds: CGRect(x: 0, y: 0, width: w, height: h), format: .L8, colorSpace: nil)
         var px = [Float](repeating: 0, count: w * h * 4)
         wiggleContext.render(g.transformed(by: sm), toBitmap: &px, rowBytes: w * 16, bounds: CGRect(x: 0, y: 0, width: w, height: h), format: .RGBAf, colorSpace: cs)
         var rgb = [Float](repeating: 0, count: w * h * 3)
         for i in 0..<(w * h) { for k in 0..<3 { rgb[i * 3 + k] = px[i * 4 + k] } }
-        let wt = mk.map { $0 > 5 ? Float(0) : Float(1) }
-        let filled = pushPull(rgb, weight: wt, w: w, h: h, channels: 3)
-        var outPx = [Float](repeating: 1, count: w * h * 4)
-        for i in 0..<(w * h) { for k in 0..<3 { outPx[i * 4 + k] = filled[i * 3 + k] } }
-        let fillImg = CIImage(bitmapData: Data(bytes: outPx, count: outPx.count * 4), bytesPerRow: w * 16,
-                              size: CGSize(width: w, height: h), format: .RGBAf, colorSpace: cs)
+        let filled = pushPull(rgb, weight: mk.map { $0 > 5 ? Float(0) : Float(1) }, w: w, h: h, channels: 3)
+        var smoothPx = [Float](repeating: 1, count: w * h * 4)
+        for i in 0..<(w * h) { for k in 0..<3 { smoothPx[i * 4 + k] = filled[i * 3 + k] } }
+        let smoothImg = CIImage(bitmapData: Data(bytes: smoothPx, count: smoothPx.count * 4), bytesPerRow: w * 16,
+                                size: CGSize(width: w, height: h), format: .RGBAf, colorSpace: cs)
             .transformed(by: sm.inverted()).clampedToExtent().cropped(to: ext)
-        // the fill replaces the picture only inside the grown subject, with a soft seam
-        let seam = matte.applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: max(3, CGFloat(W) * 0.003)])
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 2]).cropped(to: ext)
-        return fillImg.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: g, kCIInputMaskImageKey: seam])
+        var smooth = [UInt8](repeating: 0, count: W * H * 4)
+        wiggleContext.render(smoothImg, toBitmap: &smooth, rowBytes: W * 4, bounds: ext, format: .RGBA8, colorSpace: cs)
+
+        // the picture itself, full size
+        var pic = [UInt8](repeating: 0, count: W * H * 4)
+        wiggleContext.render(g, toBitmap: &pic, rowBytes: W * 4, bounds: ext, format: .RGBA8, colorSpace: cs)
+        var out = pic
+
+        // near the outline: mirror the background outward along each row
+        let band = max(12, Int(Double(W) * 0.045))        // wider than any strip a tilt uncovers
+        // sample from a little past the edge, so a dark rim or shadow hugging the subject
+        // isn't reflected into a second outline
+        let gap = max(3, Int(Double(W) * 0.004))
+        // only a thin slice of background next to the edge is used, reflected back and forth,
+        // so the fill carries that spot's texture and colour without pulling in a frame, a pole
+        // or another edge from further away (which a plain mirror bends into a copy of the
+        // subject's outline)
+        let slice = max(6, Int(Double(W) * 0.008))
+        let fade = max(6, band / 3)
+        for y in 0..<H {
+            let row = y * W
+            var x = 0
+            while x < W {
+                guard hole[row + x] > 127 else { x += 1; continue }
+                var e = x
+                while e < W && hole[row + e] > 127 { e += 1 }
+                // hole run [x, e); valid neighbours at x-1 and e
+                let hasL = x > 0, hasR = e < W
+                // where along the row to take each side's slice: as close to the edge as
+                // possible, but past any hard edge (a frame, a pole) so it isn't repeated
+                func flattest(_ left: Bool) -> Int {
+                    var best = gap, bestScore = Double.infinity
+                    var o = gap
+                    while o <= gap + 3 * slice {
+                        var lo = 255, hi = 0, ok = true
+                        for q in 0..<slice {
+                            let sx = left ? x - 1 - o - q : e + o + q
+                            if sx < 0 || sx >= W || hole[row + sx] > 127 { ok = false; break }
+                            let i = (row + sx) * 4
+                            let l = (Int(pic[i]) * 54 + Int(pic[i + 1]) * 183 + Int(pic[i + 2]) * 19) >> 8
+                            lo = min(lo, l); hi = max(hi, l)
+                        }
+                        if ok {
+                            let score = Double(hi - lo) + Double(o - gap) * 0.6
+                            if score < bestScore { bestScore = score; best = o }
+                        }
+                        o += 2
+                    }
+                    return best
+                }
+                let offL = hasL ? flattest(true) : gap, offR = hasR ? flattest(false) : gap
+                for p in x..<e {
+                    let dl = hasL ? p - x + 1 : Int.max, dr = hasR ? e - p : Int.max
+                    let d = min(dl, dr)
+                    let o = (row + p) * 4
+                    guard d < band + fade else {
+                        for k in 0..<3 { out[o + k] = smooth[o + k] }
+                        continue
+                    }
+                    // reflect across the nearer edge; fall back to the other edge, then smooth
+                    var src = -1
+                    for side in (dl <= dr ? [0, 1] : [1, 0]) {
+                        let dd = side == 0 ? p - x : e - 1 - p
+                        var q = dd % (2 * slice); if q >= slice { q = 2 * slice - 1 - q }
+                        let sx = side == 0 ? (x - 1 - offL) - q : e + offR + q
+                        if sx >= 0 && sx < W && hole[row + sx] <= 127 { src = sx; break }
+                    }
+                    let t = d <= band ? 1.0 : 1 - Double(d - band) / Double(fade)
+                    for k in 0..<3 {
+                        let m = src >= 0 ? Double(pic[(row + src) * 4 + k]) : Double(smooth[o + k])
+                        out[o + k] = UInt8(max(0, min(255, (m * t + Double(smooth[o + k]) * (1 - t)).rounded())))
+                    }
+                }
+                x = e
+            }
+        }
+        // blend the first few pixels of the hole with the picture beside it, so the jump
+        // from skipping the rim doesn't show as a line
+        for y in 0..<H {
+            let row = y * W
+            for xx in 1..<(W - 1) where hole[row + xx] > 127 {
+                var dist = 0
+                for k in 1...gap { if (xx - k >= 0 && hole[row + xx - k] <= 127) || (xx + k < W && hole[row + xx + k] <= 127) { dist = k; break } }
+                guard dist > 0 else { continue }
+                let o = (row + xx) * 4
+                let nb = (xx - dist >= 0 && hole[row + xx - dist] <= 127) ? (row + xx - dist) * 4 : (row + xx + dist) * 4
+                let t = Double(dist) / Double(gap + 1)
+                for k in 0..<3 { out[o + k] = UInt8((Double(out[o + k]) * t + Double(pic[nb + k]) * (1 - t)).rounded()) }
+            }
+        }
+        // a light vertical smoothing inside the hole only, so row-by-row mirroring doesn't
+        // leave streaks where neighbouring rows reflect from different edges
+        var final = out
+        for y in 1..<(H - 1) {
+            for xx in 0..<W where hole[y * W + xx] > 127 {
+                let o = (y * W + xx) * 4
+                for k in 0..<3 {
+                    let v = (Int(out[o - W * 4 + k]) + 2 * Int(out[o + k]) + Int(out[o + W * 4 + k])) / 4
+                    final[o + k] = UInt8(v)
+                }
+            }
+        }
+        return CIImage(bitmapData: Data(final), bytesPerRow: W * 4, size: CGSize(width: W, height: H), format: .RGBA8, colorSpace: cs)
+            .cropped(to: ext)
     }
 
     static func centroid(_ idx: [Int], gw: Int, gh: Int) -> CGPoint {
