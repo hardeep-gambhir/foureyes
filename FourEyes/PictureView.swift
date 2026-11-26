@@ -1,13 +1,13 @@
 import SwiftUI
 
-/// A picture you tilt. Laid out like the Photos viewer: back and share on top, the picture,
-/// then the look and depth controls.
+/// A picture, playing its wiggle (or following the phone's tilt), floating on a blurred copy of
+/// itself, with glass controls: back and share on top, view mode, look and depth below.
 struct PictureView: View {
     @ObservedObject var job: Job
     var onClose: () -> Void
-    @State private var slider: Double = 0.5
+    @State private var slider: Double = 0.35
     @State private var showMarker = false
-    @State private var showTiltHint = true
+    @State private var showTiltHint = false
     @State private var shareURL: URL?
     @State private var exporting = false
     @State private var dragging = false
@@ -16,66 +16,72 @@ struct PictureView: View {
     enum ViewMode: String, CaseIterable { case wiggle = "Wiggle", tilt = "Tilt" }
 
     var body: some View {
-        VStack(spacing: 0) {
-            topBar.frame(height: 44).padding(.horizontal, 8)
-            picture
-            if let e = job.error {
-                Text(e).font(.system(size: 15, weight: .medium)).foregroundStyle(.white)
-                    .multilineTextAlignment(.center).padding(.horizontal, 32).padding(.top, 24)
-                Spacer()
-            } else {
-                controls.padding(.horizontal, 24).padding(.top, 18)
-                    .opacity(job.ready ? 1 : 0.3).disabled(!job.ready)
-                Spacer(minLength: 0)
+        ZStack {
+            AmbientBackdrop(image: job.wiggleViews.first ?? job.placeholder)
+            VStack(spacing: 0) {
+                topBar.padding(.horizontal, 16).padding(.top, 4)
+                picture
+                    .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(.white.opacity(0.08), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.5), radius: 30, y: 16)
+                    .padding(.horizontal, 14).padding(.top, 14)
+                if let e = job.error {
+                    Text(e).font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.text)
+                        .multilineTextAlignment(.center).padding(.horizontal, 32).padding(.top, 24)
+                    Spacer()
+                } else {
+                    Spacer(minLength: 12)
+                    controls.padding(.horizontal, 14).padding(.bottom, 8)
+                        .opacity(job.ready ? 1 : 0.35).disabled(!job.ready)
+                }
             }
         }
-        .background(Color.black.ignoresSafeArea())
-        .onAppear {
-            slider = job.strength
-            Tilt.shared.start()
-            showTiltHint = false
-        }
+        .onAppear { slider = job.strength; Tilt.shared.start() }
         .onDisappear { Tilt.shared.stop() }
         .sheet(item: $shareURL) { url in ShareSheet(items: [url]).presentationDetents([.medium, .large]) }
     }
 
     private var topBar: some View {
-        HStack {
-            Button { onClose() } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left").font(.system(size: 17, weight: .semibold))
-                    Text("Camera").font(.system(size: 17))
+        GlassEffectContainer(spacing: 10) {
+            HStack {
+                GlassIcon(symbol: "chevron.left") { onClose() }
+                Spacer()
+                VStack(spacing: 1) {
+                    Text(job.kind == .photo ? "Photo" : "Sweep").font(.serif(17, .semibold)).foregroundStyle(Palette.text)
+                    Text(job.busy && job.ready ? "Updating…" : (job.ready ? "3D" : job.stage))
+                        .font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.dim)
+                        .contentTransition(.opacity)
                 }
-                .foregroundStyle(Palette.yellow)
-                .frame(height: 44)
-                .padding(.horizontal, 8)
+                Spacer()
+                Menu {
+                    Button { Task { exporting = true; await job.saveVideoToPhotos(); exporting = false } } label: {
+                        Label(job.savedToPhotos ? "Saved to Photos" : "Save Video to Photos", systemImage: "square.and.arrow.down")
+                    }
+                    Button { Task { exporting = true; shareURL = await job.swayVideo(); exporting = false } } label: {
+                        Label("Share Video…", systemImage: "square.and.arrow.up")
+                    }
+                } label: {
+                    Group {
+                        if exporting { ProgressView().tint(.white) } else {
+                            Image(systemName: job.savedToPhotos ? "checkmark" : "square.and.arrow.up").font(.system(size: 16, weight: .semibold))
+                        }
+                    }
+                    .foregroundStyle(Palette.text)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+                }
+                .glassEffect(.regular.interactive(), in: .circle)
+                .disabled(!job.ready || exporting)
             }
-            Spacer()
-            if job.busy && job.ready { ProgressView().tint(.white).scaleEffect(0.8) }
-            Spacer()
-            Menu {
-                Button { Task { exporting = true; await job.saveVideoToPhotos(); exporting = false } } label: {
-                    Label(job.savedToPhotos ? "Saved to Photos" : "Save Video to Photos", systemImage: "square.and.arrow.down")
-                }
-                Button { Task { exporting = true; shareURL = await job.swayVideo(); exporting = false } } label: {
-                    Label("Share Video…", systemImage: "square.and.arrow.up")
-                }
-            } label: {
-                Group {
-                    if exporting { ProgressView().tint(.white) } else { Image(systemName: "square.and.arrow.up").font(.system(size: 18, weight: .medium)) }
-                }
-                .foregroundStyle(Palette.yellow)
-                .frame(width: 44, height: 44)
-            }
-            .disabled(!job.ready || exporting)
         }
     }
 
     private var picture: some View {
         GeometryReader { geo in
             ZStack {
+                Color.black
                 if mode == .wiggle && job.wiggleViews.count >= 2 {
-                    WiggleView(views: job.wiggleViews)
+                    WigglePlayer(views: job.wiggleViews)
                 } else if let scene = job.scene {
                     DepthSceneView(scene: scene)
                 } else if job.frames.count >= 2 {
@@ -85,12 +91,14 @@ struct PictureView: View {
                 }
                 if !job.ready && job.error == nil {
                     VStack(spacing: 12) {
-                        ProgressView().tint(.white).scaleEffect(1.2)
-                        Text(job.stage).font(.system(size: 14, weight: .medium)).foregroundStyle(.white)
+                        ProgressView().tint(.white).scaleEffect(1.1)
+                        Text(job.stage).font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.text)
                         if job.kind == .sweep && job.progress > 0 && job.progress < 1 {
                             ProgressBar(progress: job.progress).frame(width: 120, height: 3)
                         }
                     }
+                    .padding(.horizontal, 22).padding(.vertical, 18)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 22))
                 }
                 if showMarker, let p = job.marker {
                     FocusSquare(active: true).frame(width: 60, height: 60)
@@ -101,16 +109,15 @@ struct PictureView: View {
                     VStack {
                         Spacer()
                         Label("Tilt your phone", systemImage: "iphone.gen3.radiowaves.left.and.right")
-                            .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                            .padding(.horizontal, 12).padding(.vertical, 7)
-                            .background(Palette.chip, in: Capsule())
-                            .padding(.bottom, 14)
+                            .font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.text)
+                            .padding(.horizontal, 14).frame(height: 34)
+                            .glassEffect(.regular, in: .capsule)
+                            .padding(.bottom, 16)
                     }
                     .transition(.opacity).allowsHitTesting(false)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.width * 5 / 4)
-            .clipped()
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in
@@ -134,45 +141,32 @@ struct PictureView: View {
     }
 
     private var controls: some View {
-        VStack(spacing: 18) {
-            HStack(spacing: 8) {
-                ForEach(ViewMode.allCases, id: \.self) { m in
-                    Button { mode = m; if m == .tilt { showTiltHint = true; DispatchQueue.main.asyncAfter(deadline: .now() + 3) { withAnimation { showTiltHint = false } } } } label: {
-                        Text(m.rawValue)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(mode == m ? .black : .white)
-                            .padding(.horizontal, 16).frame(height: 32)
-                            .background(mode == m ? AnyShapeStyle(Palette.yellow) : AnyShapeStyle(Color.white.opacity(0.14)), in: Capsule())
+        VStack(spacing: 16) {
+            HStack {
+                GlassSegment(options: ViewMode.allCases, selection: Binding(get: { mode }, set: { m in
+                    mode = m
+                    if m == .tilt {
+                        withAnimation { showTiltHint = true }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { withAnimation { showTiltHint = false } }
                     }
-                }
+                }), label: { $0.rawValue }, accent: Palette.yellow)
                 Spacer()
+                GlassSegment(options: LookStyle.allCases, selection: Binding(get: { job.style }, set: { job.setStyle($0) }),
+                             label: { $0.rawValue })
             }
-            HStack(spacing: 8) {
-                ForEach(LookStyle.allCases) { s in
-                    Button { job.setStyle(s) } label: {
-                        Text(s.rawValue)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(job.style == s ? .black : .white)
-                            .padding(.horizontal, 16).frame(height: 32)
-                            .background(job.style == s ? AnyShapeStyle(.white) : AnyShapeStyle(Color.white.opacity(0.14)), in: Capsule())
-                    }
-                }
-                Spacer()
-                if job.canRepin {
-                    Text("Tap to set the still point").font(.system(size: 12)).foregroundStyle(Palette.dim)
-                }
-            }
-            HStack(spacing: 12) {
-                Image(systemName: "square.2.layers.3d.bottom.filled").font(.system(size: 14)).foregroundStyle(Palette.dim)
+            HStack(spacing: 14) {
+                Text("Flat").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.dim)
                 Slider(value: $slider, in: 0...1) { editing in if !editing { job.setStrength(slider) } }
                     .tint(Palette.yellow)
                     .onChange(of: slider) { _, v in if job.kind == .sweep { job.strength = v } }
-                Image(systemName: "square.3.layers.3d.down.right").font(.system(size: 18)).foregroundStyle(Palette.dim)
+                Text("Deep").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.dim)
             }
-            if let n = job.note {
-                Text(n).font(.system(size: 12)).foregroundStyle(Palette.dim)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            .padding(.horizontal, 18).frame(height: 52)
+            .glassEffect(.regular, in: .capsule)
+            Text(job.note ?? (job.canRepin ? "Tap the picture to choose what stays still" : " "))
+                .font(.system(size: 12)).foregroundStyle(Palette.dim)
+                .frame(maxWidth: .infinity)
+                .multilineTextAlignment(.center)
         }
     }
 }

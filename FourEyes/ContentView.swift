@@ -2,12 +2,6 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 
-enum Palette {
-    static let yellow = Color(red: 1.0, green: 0.84, blue: 0.04)   // the Camera app's accent
-    static let chip = Color.black.opacity(0.45)
-    static let dim = Color.white.opacity(0.55)
-}
-
 struct Movie: Transferable {
     let url: URL
     static var transferRepresentation: some TransferRepresentation {
@@ -99,37 +93,23 @@ struct ContentView: View {
     // MARK: camera screen
 
     private var camera: some View {
-        VStack(spacing: 0) {
-            topBar.frame(height: 44).padding(.horizontal, 16)
-            viewfinder
-            Spacer(minLength: 8)
-            modePicker.padding(.bottom, 18)
-            bottomBar.padding(.horizontal, 28).padding(.bottom, 14)
-        }
-    }
-
-    private var topBar: some View {
-        HStack {
-            Button { cam.light.toggle() } label: {
-                Image(systemName: cam.mode == .sweep ? (cam.light ? "flashlight.on.fill" : "flashlight.off.fill")
-                                                    : (cam.light ? "bolt.fill" : "bolt.slash.fill"))
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(cam.light ? Palette.yellow : .white)
-                    .frame(width: 44, height: 44)
+        ZStack {
+            AmbientBackdrop(image: gallery.latest).opacity(0.5)
+            VStack(spacing: 0) {
+                viewfinder
+                    .clipShape(RoundedRectangle(cornerRadius: 34, style: .continuous))
+                    .padding(.horizontal, 6)
+                    .padding(.top, 6)
+                Spacer(minLength: 10)
+                modePicker
+                Spacer(minLength: 10)
+                bottomBar.padding(.horizontal, 26).padding(.bottom, 10)
             }
-            Spacer()
-            Text("3D")
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(.black)
-                .padding(.horizontal, 7).padding(.vertical, 3)
-                .background(Palette.yellow, in: RoundedRectangle(cornerRadius: 4))
-            Spacer()
-            Color.clear.frame(width: 44, height: 44)
         }
     }
 
     private var hint: String {
-        if cam.recording && cam.mode == .sweep { return "Keep sliding →" }
+        if cam.recording && cam.mode == .sweep { return "Keep sliding" }
         switch cam.mode {
         case .photo: return cam.depthAvailable ? (cam.subjectTapped ? "Subject set" : "Tap your subject") : "No depth camera. Use Sweep."
         case .sweep: return "Tap subject, press, slide sideways"
@@ -153,65 +133,74 @@ struct ContentView: View {
                     FocusSquare(active: focusFlash)
                         .frame(width: 74, height: 74).position(p).allowsHitTesting(false)
                 }
-                VStack {
-                    Text(hint)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(cam.recording ? .black : .white)
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(cam.recording ? AnyShapeStyle(Palette.yellow) : AnyShapeStyle(Palette.chip), in: Capsule())
-                        .padding(.top, 12)
-                        .animation(.easeOut(duration: 0.15), value: hint)
+                VStack(spacing: 0) {
+                    GlassEffectContainer(spacing: 12) {
+                        HStack(alignment: .center) {
+                            GlassIcon(symbol: cam.mode == .sweep ? (cam.light ? "flashlight.on.fill" : "flashlight.off.fill")
+                                                               : (cam.light ? "bolt.fill" : "bolt.slash.fill"),
+                                      size: 40, tint: cam.light ? Palette.yellow : .white) { cam.light.toggle() }
+                            Spacer()
+                            Text(hint)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(cam.recording ? .black : Palette.text)
+                                .padding(.horizontal, 14).frame(height: 32)
+                                .glassEffect(cam.recording ? .regular.tint(Palette.yellow) : .regular, in: .capsule)
+                                .contentTransition(.opacity)
+                                .animation(.easeOut(duration: 0.15), value: hint)
+                            Spacer()
+                            Text("3D")
+                                .font(.system(size: 12, weight: .heavy))
+                                .kerning(0.5)
+                                .foregroundStyle(Palette.yellow)
+                                .frame(width: 40, height: 40)
+                                .glassEffect(.regular, in: .circle)
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.top, 14)
                     Spacer()
                     if cam.recording && cam.mode == .sweep {
-                        ProgressBar(progress: cam.progress).frame(height: 3).padding(.horizontal, 40).padding(.bottom, 14)
+                        ProgressBar(progress: cam.progress).frame(height: 4).padding(.horizontal, 48).padding(.bottom, 20)
                     } else {
-                        zoomChips.padding(.bottom, 12)
+                        zoomChips.padding(.bottom, 16)
                     }
                 }
                 .allowsHitTesting(!cam.recording)
             }
             .frame(width: geo.size.width, height: geo.size.width * 5 / 4)
-            .clipped()
         }
         .aspectRatio(4.0 / 5.0, contentMode: .fit)
         .overlay {
             if cam.status == .denied || cam.status == .unavailable {
                 Text(cam.status == .denied ? "Camera access is off.\nTurn it on in Settings > Four Eyes." : "Camera unavailable.")
-                    .font(.system(size: 15, weight: .medium)).foregroundStyle(.white).multilineTextAlignment(.center)
+                    .font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.text).multilineTextAlignment(.center)
             }
         }
     }
 
     private var zoomChips: some View {
-        HStack(spacing: 8) {
-            ForEach([CGFloat(1), 2], id: \.self) { z in
-                Button { cam.setZoom(z) } label: {
-                    Text(cam.zoom == z ? "\(Int(z))×" : "\(Int(z))")
-                        .font(.system(size: cam.zoom == z ? 13 : 11, weight: .bold))
-                        .foregroundStyle(cam.zoom == z ? Palette.yellow : .white)
-                        .frame(width: cam.zoom == z ? 38 : 30, height: cam.zoom == z ? 38 : 30)
-                        .background(Palette.chip, in: Circle())
+        GlassEffectContainer(spacing: 6) {
+            HStack(spacing: 6) {
+                ForEach([CGFloat(1), 2], id: \.self) { z in
+                    let on = cam.zoom == z
+                    Button { withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { cam.setZoom(z) } } label: {
+                        Text(on ? "\(Int(z))×" : "\(Int(z))")
+                            .font(.system(size: on ? 13 : 11, weight: .bold))
+                            .foregroundStyle(on ? Palette.yellow : Palette.text)
+                            .frame(width: on ? 40 : 32, height: on ? 40 : 32)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .circle)
                 }
             }
         }
-        .padding(4)
-        .background(Color.black.opacity(0.25), in: Capsule())
-        .animation(.easeOut(duration: 0.15), value: cam.zoom)
     }
 
     private var modePicker: some View {
-        HStack(spacing: 30) {
-            ForEach(CaptureMode.allCases) { m in
-                Button { cam.setMode(m) } label: {
-                    Text(m.rawValue)
-                        .font(.system(size: 14, weight: .semibold))
-                        .kerning(1)
-                        .foregroundStyle(cam.mode == m ? Palette.yellow : .white)
-                }
-                .disabled(cam.recording)
-            }
-        }
-        .animation(.easeOut(duration: 0.15), value: cam.mode)
+        GlassSegment(options: CaptureMode.allCases, selection: Binding(get: { cam.mode }, set: { cam.setMode($0) }),
+                     label: { $0.rawValue }, accent: Palette.yellow)
+            .disabled(cam.recording)
+            .opacity(cam.recording ? 0.4 : 1)
     }
 
     private var bottomBar: some View {
@@ -221,13 +210,16 @@ struct ContentView: View {
                     if let t = gallery.latest {
                         Image(uiImage: t).resizable().scaledToFill()
                     } else {
-                        Color.white.opacity(0.08)
+                        Image(systemName: "square.grid.2x2").font(.system(size: 18, weight: .medium)).foregroundStyle(Palette.dim)
                     }
                 }
-                .frame(width: 50, height: 50)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.white.opacity(0.25), lineWidth: 1))
+                .frame(width: 52, height: 52)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(4)
+                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
             Spacer()
             Shutter(mode: cam.mode, recording: cam.recording, progress: cam.progress) { cam.shutter() }
                 .disabled(cam.recording || cam.status != .ready)
@@ -235,10 +227,12 @@ struct ContentView: View {
             PhotosPicker(selection: $pickItem, matching: .any(of: [.depthEffectPhotos, .images, .videos]),
                          preferredItemEncoding: .current) {
                 Image(systemName: "photo.on.rectangle.angled")
-                    .font(.system(size: 19, weight: .medium)).foregroundStyle(.white)
-                    .frame(width: 50, height: 50)
-                    .background(Color.white.opacity(0.12), in: Circle())
+                    .font(.system(size: 20, weight: .medium)).foregroundStyle(Palette.text)
+                    .frame(width: 60, height: 60)
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .circle)
         }
     }
 }
@@ -255,15 +249,17 @@ struct Shutter: View {
     var body: some View {
         Button(action: action) {
             ZStack {
-                Circle().stroke(.white, lineWidth: 4).frame(width: 78, height: 78)
+                Circle().fill(.clear).frame(width: 84, height: 84)
+                    .glassEffect(.regular.interactive(), in: .circle)
+                Circle().stroke(.white.opacity(0.9), lineWidth: 3).frame(width: 74, height: 74)
                 if recording {
                     Circle().trim(from: 0, to: progress)
                         .stroke(Palette.yellow, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                        .rotationEffect(.degrees(-90)).frame(width: 78, height: 78)
+                        .rotationEffect(.degrees(-90)).frame(width: 74, height: 74)
                 }
                 RoundedRectangle(cornerRadius: recording ? 8 : 33)
                     .fill(mode == .sweep ? Color(red: 1, green: 0.23, blue: 0.19) : .white)
-                    .frame(width: recording ? 30 : 66, height: recording ? 30 : 66)
+                    .frame(width: recording ? 28 : 62, height: recording ? 28 : 62)
                     .scaleEffect(pressed ? 0.9 : 1)
             }
         }

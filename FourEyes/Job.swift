@@ -68,6 +68,7 @@ final class Job: ObservableObject, Identifiable {
             let cgs = await Task.detached(priority: .userInitiated) { scene.views(count: 4, width: 1080) }.value
             guard g == viewsGen else { return }
             photoViews = cgs.map { UIImage(cgImage: $0) }
+            if let dir { Task.detached(priority: .utility) { Gallery.saveWiggle(cgs, to: dir) } }
         }
     }
     var canRepin: Bool { kind == .photo || clip != nil }
@@ -213,6 +214,8 @@ final class Job: ObservableObject, Identifiable {
         }
         meta?.frameCount = raw.count
         persist(thumb: frames.isEmpty ? nil : frames[frames.count / 2].cgImage)
+        let w = wiggleViews.compactMap(\.cgImage)
+        Task.detached(priority: .utility) { Gallery.saveWiggle(w, to: dir) }
     }
 
     // MARK: edits
@@ -241,6 +244,7 @@ final class Job: ObservableObject, Identifiable {
                 guard g == gen else { return }
                 frames = cg.map { UIImage(cgImage: $0) }
                 persist(thumb: cg[cg.count / 2])
+                if let dir { let w = wiggleViews.compactMap(\.cgImage); Task.detached(priority: .utility) { Gallery.saveWiggle(w, to: dir) } }
             }
         }
     }

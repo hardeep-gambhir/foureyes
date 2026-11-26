@@ -5,6 +5,7 @@
 //   source.dat   PHOTO: the original photo with its depth (so the 3D can be rebuilt)
 //   fNN.jpg      SWEEP: the pinned views, ungraded, in parallax order
 //   thumb.jpg    graded preview for the grid
+//   wN.jpg       the four wiggle views, small, so the grid can play them
 
 import SwiftUI
 
@@ -58,12 +59,27 @@ enum Gallery {
     }
 
     static func saveThumb(_ cg: CGImage, to dir: URL) {
-        let w = 420, h = Int(Double(cg.height) * 420 / Double(cg.width))
+        if let small = shrink(cg, to: 420) { Exporter.writeJPEG(small, to: dir.appendingPathComponent("thumb.jpg"), quality: 0.85) }
+    }
+
+    /// The four wiggle views, small, for the grid.
+    static func saveWiggle(_ views: [CGImage], to dir: URL) {
+        for (k, v) in views.enumerated() {
+            if let small = shrink(v, to: 480) { Exporter.writeJPEG(small, to: dir.appendingPathComponent("w\(k).jpg"), quality: 0.82) }
+        }
+    }
+
+    static func wiggle(_ dir: URL) -> [UIImage] {
+        (0..<4).compactMap { UIImage(contentsOfFile: dir.appendingPathComponent("w\($0).jpg").path) }
+    }
+
+    static func shrink(_ cg: CGImage, to w: Int) -> CGImage? {
+        let h = Int(Double(cg.height) * Double(w) / Double(cg.width))
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return }
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         ctx.interpolationQuality = .high
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-        if let small = ctx.makeImage() { Exporter.writeJPEG(small, to: dir.appendingPathComponent("thumb.jpg"), quality: 0.85) }
+        return ctx.makeImage()
     }
 
     static func delete(_ c: Capture) { try? FileManager.default.removeItem(at: c.dir) }

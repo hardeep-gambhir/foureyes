@@ -115,19 +115,3 @@ struct FramesTiltView: View {
         }
     }
 }
-
-// MARK: - Wiggle
-
-/// Four views played like the reference camera's videos: each held 0.1 s, forward and back
-/// (1-2-3-4-3-2-1-2…), hard cuts. The subject stays put; everything else rocks around it.
-struct WiggleView: View {
-    let views: [UIImage]
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.1)) { ctx in
-            let order = Exporter.wiggleOrder(views.count)
-            let k = Int((ctx.date.timeIntervalSinceReferenceDate * 10).rounded(.down)) % order.count
-            Image(uiImage: views[order[k]]).resizable().scaledToFill()
-        }
-    }
-}
