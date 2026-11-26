@@ -60,7 +60,7 @@ public enum FilmLook {
         // exposure: bring the middle toward 0.45, gently, in linear light; a night shot stays
         // darker than a sunny one
         let m = max(0.02, (med - b) / (wp - b))
-        let target = 0.49 * pow(m / 0.49, 0.35)
+        let target = 0.40 * pow(m / 0.40, 0.4)
         let gain = min(1.5, max(0.55, pow(target, 2.2) / pow(m, 2.2)))
         // take out about half of the light's colour cast, like a lab scan does; a warm room
         // stays a little warm, but skin and walls stop going orange
@@ -105,7 +105,7 @@ public enum FilmLook {
         let scr = CIFilter.screenBlendMode(); scr.inputImage = tint.outputImage; scr.backgroundImage = img
         if !skip.contains("hal") { img = scr.outputImage!.cropped(to: ext) }
 
-        let vig = CIFilter.vignette(); vig.inputImage = img; vig.intensity = 0.35; vig.radius = Float(1.5 * scale)
+        let vig = CIFilter.vignette(); vig.inputImage = img; vig.intensity = 0.6; vig.radius = Float(1.5 * scale)
         img = vig.outputImage!.cropped(to: ext)
 
         // grain: soft clumps, multiplicative so it reads evenly; mostly shared across the
@@ -143,19 +143,19 @@ public enum FilmLook {
         var r = r0, g = g0, b = b0
         let l0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
         // quiet colour, quieter still in the shadows (a scan's shadows go grey-blue)
-        let sat = 0.76 + 0.12 * min(1, l0 / 0.5)
+        let sat = 0.82 + 0.1 * min(1, l0 / 0.5)
         r = l0 + (r - l0) * sat; g = l0 + (g - l0) * sat; b = l0 + (b - l0) * sat
         // soft contrast with a long toe
         func tone(_ x: Double) -> Double {
             let x = min(1.6, max(0, x))
             let xs = min(1, x)
-            let c = 0.75 * x + 0.25 * xs * xs * (3 - 2 * xs)
-            return shoulder(c, knee: 0.7, top: 1.06)
+            let c = 0.6 * x + 0.4 * xs * xs * (3 - 2 * xs)
+            return shoulder(c, knee: 0.66, top: 1.0)
         }
         r = tone(r); g = tone(g); b = tone(b)
         // the scan's ends: blacks lifted to a blue-grey, the top to a warm 0.9
-        let lo = (r: 0.055, g: 0.070, b: 0.130)
-        let hi = (r: 0.930, g: 0.920, b: 0.880)
+        let lo = (r: 0.030, g: 0.038, b: 0.075)
+        let hi = (r: 0.900, g: 0.880, b: 0.830)
         r = lo.r + (hi.r - lo.r) * r
         g = lo.g + (hi.g - lo.g) * g
         b = lo.b + (hi.b - lo.b) * b
