@@ -129,7 +129,7 @@ final class Job: ObservableObject, Identifiable {
 
     private func grade(_ m: DepthModel) async -> DepthTextures {
         await Task.detached(priority: .userInitiated) {
-            DepthBuilder.textures(m, graded: FilmLook.apply([m.color])[0])
+            DepthBuilder.textures(m, graded: FilmLook.apply([m.color], light: m.light, subject: m.matte)[0])
         }.value
     }
 

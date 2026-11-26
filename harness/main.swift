@@ -149,7 +149,8 @@ case "render":
     guard let m = DepthBuilder.build(data: data) else { print("no model"); exit(1) }
     print("build \(String(format: "%.2f", Date().timeIntervalSince(t0)))s source \(m.source) matte \(m.matte != nil) subject \(m.subjectDepth)")
     t0 = Date()
-    let tex = DepthBuilder.textures(m, graded: FilmLook.apply([m.color])[0])
+    print("light bv \(m.light.brightness.map { String(format: "%.1f", $0) } ?? "-") level \(String(format: "%.2f", m.light.level))")
+    let tex = DepthBuilder.textures(m, graded: FilmLook.apply([m.color], light: m.light, subject: m.matte)[0])
     print("textures \(String(format: "%.2f", Date().timeIntervalSince(t0)))s")
     Exporter.writeJPEG(tex.back, to: URL(fileURLWithPath: "\(out)/back.jpg"))
     if let f = tex.front {

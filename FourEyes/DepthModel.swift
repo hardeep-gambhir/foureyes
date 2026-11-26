@@ -28,6 +28,8 @@ public struct DepthModel {
     /// own flat layer, so its outline is the photo's own pixels and never stretches. Nil when the
     /// photo has no clear subject; then the whole picture is one surface.
     public var matte: CIImage?
+    /// The light the photo was taken in (camera brightness value), for the film look.
+    public var light = SceneLight()
     /// Depth of everything behind the subject, with the subject's area filled in from around it
     /// and smoothed, so the background surface has no tears.
     public var backDepth: [Float] = []
@@ -171,6 +173,7 @@ public enum DepthBuilder {
 
         var model = DepthModel(color: color, depth: d, gw: gw, gh: gh, source: source, subjectDepth: subj, subjectPoint: subjPt, photoCrop: cropN)
         model.matte = matte
+        model.light = SceneLight(properties: photo0.properties)
         model.backDepth = back
         return model
     }

@@ -36,7 +36,16 @@ Tilt comes from Core Motion gravity, smoothed. The neutral position drifts towar
 
 ## Look
 
-`FilmLook.swift`. Every picture gets one look, with no switch for it: a scanned colour negative from a multi-lens film camera, matched by measurement to six RETO clips. Exposure sits darker than a phone photo, with real contrast in the midtones. Blacks go deep with a slight blue lift, midtones lean a little green, highlights a little warm, and the brightest point sits near 0.85, so nothing blows out. Colour is slightly quieter than the phone, and quieter still in the shadows. The corners fall off like a cheap lens. About half of the light's colour cast is taken out first, the way a lab scan does, so warm rooms don't turn skin orange. On top: a slightly soft lens, a faint red glow around the brightest highlights, a light vignette, and fine grain with a little colour in it. Exposure is pulled toward the middle in linear light first, so a night shot still stays darker than a sunny one.
+`FilmLook.swift`. Every picture gets one look, with no switch for it: a scanned colour negative from a film camera, matched by measurement to six RETO clips. Exposure sits darker than a phone photo, blacks go deep with a slight blue lift, midtones lean a little green, highlights a little warm, and nothing blows out. On top: a soft lens, a red glow around bright lights, dark corners and grain.
+
+The look follows the light the photo was taken in. The app reads the camera's brightness value from the photo's metadata (about −4 at night, 3 in an office, 9 in sun) and sets the film's behaviour from it:
+
+- **Sun:** crisp contrast, cleaner colour, fine grain, cool shadows; the light's colour cast is mostly scanned out.
+- **Indoors:** softer contrast, more grain, and more of the room's warmth kept, since film doesn't correct for a lamp the way a phone does.
+- **Night:** film underexposes. The picture stays dark, blacks go flat and muddy, colour drains, grain gets heavy and coarse, and lights bloom with red halation.
+- **Backlit subject:** when the subject is much darker than what's around it, exposure is metered on the subject (using the cut-out), so a face against a window isn't left in silhouette.
+
+Sweeps carry no brightness value, so they get the indoor setting.
 
 ## Measured
 
